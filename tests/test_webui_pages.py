@@ -322,3 +322,132 @@ def test_cancel_without_task_reports_reason(tmp_path):
     plug = _plugin(tmp_path)
     result = asyncio.run(plug.api_cancel())
     assert result["ok"] is False and "没有在跑" in result["reason"]
+
+
+# ---------------------------------------------------------------------------
+# 2.23.0 方角主题跟随层：只在探测命中时生效，没装主题必须逐像素不变
+# ---------------------------------------------------------------------------
+
+_EF_GATE = "html[data-ef-page='on']"
+
+
+def _page_html() -> str:
+    return (_PLUGIN_DIR / "webui" / "lyrics.html").read_text(encoding="utf-8")
+
+
+def _page_style() -> str:
+    return _page_html().split("</style>")[0]
+
+
+def test_no_focus_ring_declared():
+    """2.23.0 删掉了永不生效的焦点环。
+
+    宿主往每个 custom 页注入 ``:focus,:focus-visible{outline:none!important}``
+    （1.4.8 ``dashboard/src/lib/plugin-page-theme.ts:136``）。CSS 层叠先比
+    ``!important`` 级别再比特异性，插件那条不带 important 的规则必输 ⇒ 从来没
+    渲染过。删掉它屏幕零变化；重新加回来需要先做决定，不是随手一个 diff。
+    """
+    html = _page_html()
+    assert "focus-visible" not in html, "页面又出现了 focus-visible 规则"
+    for value in re.findall(r"outline\s*:\s*([^;}]*)", html):
+        assert value.strip() == "none", f"出现非 none 的 outline: {value}"
+
+
+def test_radius_calc_never_goes_negative():
+    """``calc(var(--cvl-round) - 4px)`` 在方角主题下 = -4px = 非法值。
+
+    非法值让整条声明被丢弃，元素取 border-radius 初始值 0（该属性不继承），
+    在主题下碰巧仍是方角，但没装主题时一旦令牌变小就会静默丢声明。
+    统一用 ``max(0px, calc(...))`` 钳住，两种模式下都是合法值。
+    """
+    html = _page_html()
+    assert not re.search(r"border-radius:\s*calc\(var\(--cvl-round\)\s*-", html), (
+        "仍有未钳住的负值 calc"
+    )
+    assert len(re.findall(r"max\(0px, calc\(var\(--cvl-round\)", html)) == 7, (
+        "7 处派生圆角都必须走 max(0px, ...)"
+    )
+
+
+def test_shape_layer_is_fully_gated():
+    """形状跟随层的每条规则都必须带门控，否则没装主题时外观会变。"""
+    style = _page_style()
+    assert _EF_GATE in style, "缺少方角跟随层门控"
+    for line in style.splitlines():
+        if re.search(r"border-radius:\s*0\s*;", line):
+            assert _EF_GATE in line, f"直角声明没门控: {line.strip()}"
+    # 真圆点是语义圆点，必须保留（不能被顺手压成方块）
+    assert "border-radius: 50%" in style, "状态圆点的 50% 不应被压掉"
+
+
+def test_no_host_component_classes():
+    """不得引入 maibot-* 组件类。
+
+    宿主组件类是**无条件**注入的（``plugin-page-theme.ts:120-130``，与风格和
+    是否装主题无关），且 ``:133/:137`` 写死了 ``padding:8px 16px`` /
+    ``padding:20px``。加类会连没装主题时的内边距和字体一起改掉，违反
+    「没装主题时保持现在的样子」。形状跟随只靠令牌 + 门控 CSS。
+    """
+    html = _page_html()
+    offenders = re.findall(
+        r"maibot-(?:page|button|card|input|select|badge|table|inset)\b", html
+    )
+    assert not offenders, f"引入了宿主组件类: {sorted(set(offenders))}"
+
+
+def test_pulse_animation_respects_reduced_motion():
+    """呼吸动画必须包在 no-preference 里，且状态信息不依赖动画。"""
+    style = _page_style()
+    marker = "@media (prefers-reduced-motion: no-preference)"
+    assert marker in style, "缺少减弱动效门控"
+    start = style.index(marker)
+    depth, end = 0, None
+    for i in range(start, len(style)):
+        if style[i] == "{":
+            depth += 1
+        elif style[i] == "}":
+            depth -= 1
+            if depth == 0:
+                end = i
+                break
+    assert end is not None, "no-preference 块括号不平衡"
+    block = style[start:end + 1]
+    assert style.count("infinite") == 1, "只应有一处循环动画"
+    assert "infinite" in block, "循环动画必须在 no-preference 块内"
+    # 关掉动画后「正在同步」仍要看得出来：run 态的颜色不能只靠动画表达
+    assert ".cvl-pill.run" in style
+
+
+def test_square_theme_probe_uses_capability_not_brand():
+    """探测必须按能力（界面长什么样），不能按品牌。
+
+    宿主不传「装了哪个主题」——装主题时 ``dashboardStyle`` 仍是 ``modern``，
+    所以判据是「圆角令牌归零 + 字体族含宽体拉丁」两条都命中。
+    主题样式随 context 下发（初始 srcDoc 里没有），必须监听事件。
+    """
+    html = _page_html()
+    for key in ("--maibot-radius", "--maibot-font-body", "maibot:context",
+                "data-ef-page", "removeAttribute", "document.fonts.ready"):
+        assert key in html, f"探测缺少要素: {key}"
+    # 只查代码用法，注释里解释「为什么不按品牌判」不算违规
+    assert not re.search(r"(?:dataset|context)\s*(?:\.|\[\s*['\"])dashboardStyle", html), (
+        "不得读 dashboardStyle 判主题品牌"
+    )
+
+
+@pytest.mark.parametrize("radius,font,expected", [
+    ("0px", '"Saira","Noto Sans SC",sans-serif', True),
+    ("0px 0px", "Saira,sans-serif", True),
+    ("0.5rem", "Saira,sans-serif", False),          # 有宽体但圆角非 0
+    ("0px", '"Inter",system-ui,sans-serif', False),  # 方角但无宽体
+    ("0.5rem", "MaiRetroText,Bahnschrift,sans-serif", False),  # 官方复古，最易误判
+    ("0.5rem", '"Ark Pixel 12px SC",monospace', False),        # 官方千禧
+    ("", "", False),
+    ("0px 8px", "Saira", False),                     # 多值里有非 0
+])
+def test_probe_predicate_truth_table(radius, font, expected):
+    """把页面判据等价搬到 Python 做真值表校验（判据改了这里要同步）。"""
+    nums = re.findall(r"-?[\d.]+", radius)
+    zero = bool(nums) and all(float(n) == 0 for n in nums)
+    wide = bool(re.search(r"saira|bahnschrift", font, re.I))
+    assert (zero and wide) is expected

@@ -84,7 +84,11 @@
   .cvl-pill.warn::before { background: var(--cvl-warn); }
   .cvl-pill.bad { color: var(--cvl-bad); border-color: var(--cvl-bad); background: var(--cvl-bad-soft); }
   .cvl-pill.bad::before { background: var(--cvl-bad); }
-  .cvl-pill.run::before { animation: cvl-pulse 1.2s ease-in-out infinite; }
+  /* 呼吸只在用户没要求「减弱动态效果」时跑。关掉系统动画的人看到常亮的点，
+     .cvl-pill.run 本身的颜色不变 ⇒ 「正在同步」这条信息不靠动画传达，不会丢。 */
+  @media (prefers-reduced-motion: no-preference) {
+    .cvl-pill.run::before { animation: cvl-pulse 1.2s ease-in-out infinite; }
+  }
   @keyframes cvl-pulse { 0%, 100% { opacity: 1; } 50% { opacity: 0.25; } }
 
   /* ---- 错误横幅 ---- */
@@ -111,7 +115,7 @@
   /* ---- KPI 瓦片 ---- */
   .cvl-kpis { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 12px; margin-bottom: 16px; }
   .cvl-kpi {
-    padding: 13px 15px; border-radius: calc(var(--cvl-round) - 2px);
+    padding: 13px 15px; border-radius: max(0px, calc(var(--cvl-round) - 2px));
     border: 1px solid var(--cvl-line); background: var(--cvl-tint);
   }
   .cvl-kpi-label { font-size: 11.5px; color: var(--cvl-dim); margin-bottom: 4px; }
@@ -133,14 +137,13 @@
   .cvl-task-controls { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; margin-bottom: 14px; }
   .cvl-field-label { font-size: 12.5px; color: var(--cvl-dim); }
   .cvl-input {
-    padding: 7px 12px; border-radius: calc(var(--cvl-round) - 4px);
+    padding: 7px 12px; border-radius: max(0px, calc(var(--cvl-round) - 4px));
     border: 1px solid var(--cvl-line); background: var(--cvl-tint); color: var(--cvl-ink);
     font: inherit; font-size: 13px;
   }
-  .cvl-input:focus-visible { outline: 2px solid var(--cvl-accent); outline-offset: 1px; }
   .cvl-input.num { width: 110px; }
   .cvl-btn {
-    padding: 7px 14px; border-radius: calc(var(--cvl-round) - 4px);
+    padding: 7px 14px; border-radius: max(0px, calc(var(--cvl-round) - 4px));
     border: 1px solid var(--cvl-line); background: var(--cvl-panel); color: var(--cvl-ink);
     font: inherit; font-size: 13px; font-weight: 500; cursor: pointer;
     display: inline-flex; align-items: center; gap: 6px;
@@ -154,7 +157,7 @@
   .cvl-progress-track { height: 9px; border-radius: 999px; background: var(--cvl-track); overflow: hidden; margin: 6px 0 12px; }
   .cvl-progress-fill { height: 100%; border-radius: 999px; background: var(--cvl-accent); transition: width 0.4s ease; }
   .cvl-task-stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(110px, 1fr)); gap: 10px; margin-bottom: 10px; }
-  .cvl-mini { padding: 9px 12px; border-radius: calc(var(--cvl-round) - 4px); background: var(--cvl-tint); border: 1px solid var(--cvl-line); }
+  .cvl-mini { padding: 9px 12px; border-radius: max(0px, calc(var(--cvl-round) - 4px)); background: var(--cvl-tint); border: 1px solid var(--cvl-line); }
   .cvl-mini-label { font-size: 11px; color: var(--cvl-dim); }
   .cvl-mini-value { font-size: 16px; font-weight: 700; font-variant-numeric: tabular-nums; }
   .cvl-summary { font-size: 12.5px; color: var(--cvl-dim); white-space: pre-wrap; word-break: break-word; }
@@ -166,7 +169,7 @@
   .cvl-search-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; margin-bottom: 14px; }
   .cvl-search-bar .cvl-input.keyword { flex: 1 1 240px; min-width: 200px; }
   .cvl-select {
-    padding: 7px 12px; border-radius: calc(var(--cvl-round) - 4px);
+    padding: 7px 12px; border-radius: max(0px, calc(var(--cvl-round) - 4px));
     border: 1px solid var(--cvl-line); background: var(--cvl-tint); color: var(--cvl-ink);
     font: inherit; font-size: 13px;
   }
@@ -175,7 +178,7 @@
   .cvl-result-list { display: flex; flex-direction: column; gap: 8px; max-height: 520px; overflow-y: auto; padding-right: 4px; }
   .cvl-result {
     text-align: left; width: 100%; padding: 10px 12px; cursor: pointer;
-    border-radius: calc(var(--cvl-round) - 4px); border: 1px solid var(--cvl-line);
+    border-radius: max(0px, calc(var(--cvl-round) - 4px)); border: 1px solid var(--cvl-line);
     background: var(--cvl-tint); color: var(--cvl-ink); font: inherit;
     display: flex; flex-direction: column; gap: 4px;
   }
@@ -184,7 +187,7 @@
   .cvl-result-name { font-size: 13.5px; font-weight: 600; }
   .cvl-result-meta { font-size: 11.5px; color: var(--cvl-dim); display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
   .cvl-detail {
-    padding: 18px 22px; border-radius: calc(var(--cvl-round) - 2px);
+    padding: 18px 22px; border-radius: max(0px, calc(var(--cvl-round) - 2px));
     border: 1px solid var(--cvl-line); background: var(--cvl-tint); min-height: 320px;
   }
   .cvl-detail-name { margin: 0 0 4px; font-size: 17px; font-weight: 700; }
@@ -208,6 +211,28 @@
   .cvl-table tr:last-child td { border-bottom: none; }
   .cvl-empty-row { color: var(--cvl-dim); font-size: 12.5px; padding: 14px 0; text-align: center; }
   .cvl-foot { margin-top: 20px; font-size: 11.5px; color: var(--cvl-dim); text-align: center; }
+
+  /* ---- 方角主题跟随层（只在探测命中时生效）----
+     宿主把 custom 页放进 <iframe sandbox> 且不给 allow-same-origin，父页主题的
+     style / html.dark / --ef-* 一律穿不进来；能过桥的只有宿主采样的 13 个
+     --maibot-* 令牌。配色和 var(--cvl-round) 因此已自动跟随，但**写死**的圆角
+     （logo 11px、徽章与进度条 999px）不会跟着变方。
+
+     这一层只补那些写死值，全部挂在 html[data-ef-page='on'] 下：
+       · 判据 = 圆角令牌归零 + 字体族含宽体拉丁（Saira/Bahnschrift），两条都中才算；
+       · 没装主题时判据不成立 ⇒ 整层不生效，页面与旧版逐像素一致；
+       · 不加任何 maibot-* 组件类——宿主组件类是无条件注入的，加了会连没装主题
+         时的 padding / 字体一起改掉。
+     真圆点（.cvl-pill::before 的 50%）是语义圆点，保留不压。 */
+  html[data-ef-page='on'] .cvl-logo { border-radius: 0; }
+  html[data-ef-page='on'] .cvl-pill { border-radius: 0; }
+  html[data-ef-page='on'] .cvl-progress-track,
+  html[data-ef-page='on'] .cvl-progress-fill { border-radius: 0; }
+  /* 方角语法下用 1px 细线表达选中，替掉外发光式 box-shadow */
+  html[data-ef-page='on'] .cvl-result.active { box-shadow: none; border-color: var(--cvl-accent); }
+  /* 数字等宽对齐，便于纵向比数 */
+  html[data-ef-page='on'] .cvl-kpi-value,
+  html[data-ef-page='on'] .cvl-mini-value { font-variant-numeric: tabular-nums; letter-spacing: 0.01em; }
 </style>
 
 <div class="cvl-root">
@@ -349,6 +374,36 @@
   "use strict";
   const $ = (id) => document.getElementById(id);
   const bridge = window.maibot;
+
+  /* ---------- 方角主题能力探测 ----------
+     宿主不告诉我们「装了哪个主题」（装主题时 dashboardStyle 仍是 modern），
+     所以只能判界面长什么样：圆角令牌归零 + 字体族含宽体拉丁，两条都中才认。
+     官方三风格（modern / millennium / future-retro）圆角都非 0，不会误判。
+     命中后只给 html 挂一个开关属性，形状变化全在 CSS 里，没命中就一个像素不动。 */
+  const WIDE_LATIN = /saira|bahnschrift/i;
+  function tokenValue(name) {
+    return getComputedStyle(document.documentElement).getPropertyValue(name).trim();
+  }
+  function radiusIsZero() {
+    const raw = tokenValue("--maibot-radius");
+    if (!raw) return false;
+    const nums = raw.match(/-?[\d.]+/g);
+    if (!nums || !nums.length) return false;
+    return nums.every((n) => parseFloat(n) === 0);
+  }
+  function detectSquareTheme() {
+    const on = radiusIsZero() && WIDE_LATIN.test(tokenValue("--maibot-font-body"));
+    const html = document.documentElement;
+    if (on) html.setAttribute("data-ef-page", "on");
+    else html.removeAttribute("data-ef-page");
+  }
+  // 主题样式随 context 下发（初始 srcDoc 里没有），必须监听事件而不是只跑一次。
+  window.addEventListener("maibot:context", detectSquareTheme);
+  if (bridge && bridge.context && bridge.context.styles) detectSquareTheme();
+  // 字体是异步 data: 注入的，就绪后再判一次，避免首帧字体族还没解析出来。
+  if (document.fonts && document.fonts.ready) {
+    document.fonts.ready.then(detectSquareTheme).catch(() => {});
+  }
 
   /* ---------- 宿主桥接：并发 ≤2 的调度器 ----------
      宿主 SDK 在 pending >= 2 时直接 throw，这里用队列把并发压到 2 以内。

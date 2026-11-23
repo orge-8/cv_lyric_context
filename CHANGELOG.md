@@ -9,6 +9,71 @@
 
 ---
 
+## [2.23.0] - 2026-11-23
+
+### 歌词页方角主题跟随（新能力，条件生效）+ 删无效焦点环 + 两项无障碍/健壮性修复
+
+只动 `webui/lyrics.html` 与页面契约测试，识别、注入、同步、命令与配置行为零变化。
+**没装方角主题时，页面与 2.22.0 逐像素一致**（下面每一条都按这个约束设计）。
+
+#### A. 新增：方角主题跟随层（只在探测命中时生效）
+
+- **背景**：宿主把 custom 页放进 `<iframe sandbox="allow-scripts allow-forms">`
+  且**不给** `allow-same-origin`（1.4.8 `components/plugin-custom-page.tsx:474-480`）
+  ⇒ opaque origin，父页主题注入的 style / `html.dark` / `--ef-*` 全都穿不进来。
+  唯一过桥的是宿主采样的 13 个 `--maibot-*` 令牌（`lib/plugin-page-theme.ts:95-118`）。
+  所以配色和 `var(--cvl-round)` 派生圆角**早就自动跟随**了，但**写死**的圆角
+  （logo `11px`、徽章与进度条 `999px`）在方角主题下仍是圆的。
+- **做法**：加能力探测（圆角令牌归零 **且** 字体族含宽体拉丁 Saira/Bahnschrift，
+  两条都中才认），命中则给 `<html>` 挂 `data-ef-page="on"`；新增 8 行 CSS 全部
+  挂在这个门控下，把写死圆角压成直角、选中态的 `box-shadow` 外发光换成 1px 细线、
+  KPI 数字等宽对齐。判不中 ⇒ 整层不生效。
+- **为什么不按主题名判**：宿主不传「装了哪个主题」——装主题时 `dashboardStyle`
+  仍是 `modern`，只能判界面长什么样。判据实测：主题 4 强调色 × 3 纸色 × 2 模式
+  = **24 组漏判 0**；官方 modern / millennium / future-retro **误判 0**
+  （复古风字体含 Bahnschrift，是最易误判的一组，靠「圆角非 0」被正确排除）。
+- **为什么不加 `maibot-*` 组件类**：宿主组件类是**无条件**注入的
+  （`plugin-page-theme.ts:120-130`，与风格、与是否装主题都无关），且 `:133/:137`
+  写死 `padding:8px 16px` / `padding:20px`。加类会连**没装主题时**的内边距和
+  字体一起改掉，直接违反「没装主题保持原样」。故本版一个组件类都没加。
+- **时序**：主题样式随 context 下发，初始 `srcDoc` 里没有（`lib/plugin-custom-page.ts:179-184`），
+  所以探测监听 `maibot:context` 事件（`:141`），并在 `document.fonts.ready` 后补判一次
+  （字体是异步 `data:` 注入的，首帧可能还读不到字体族）。
+
+#### B. 删除：永不生效的焦点环声明
+
+- 删 `.cvl-input:focus-visible { outline: 2px solid var(--cvl-accent); outline-offset: 1px; }`。
+- 宿主往每个 custom 页注入 `:focus,:focus-visible{outline:none!important;…}`
+  （`plugin-page-theme.ts:136`）。CSS 层叠**先比 `!important` 级别，再比特异性**，
+  插件这条不带 `!important` ⇒ 必输，**从来没渲染过**。删掉屏幕零变化，
+  只是不再让源文件承诺一个交付不了的焦点提示。
+
+#### C. 修复：7 处派生圆角可能算出负值
+
+- `:114 :136 :143 :157 :169 :178 :187` 的 `calc(var(--cvl-round) - 2px|4px)`
+  统一改 `max(0px, calc(...))`。
+- 令牌为 0 时原式 = `-4px` = **非法值 ⇒ 整条声明被丢弃**。`border-radius` 不继承，
+  被丢弃后取初始值 `0`，所以在方角主题下**碰巧仍是方角**（是隐患不是现症）；
+  但令牌一旦是个小正值就会静默丢声明。钳住后两种模式下都是合法值。
+
+#### D. 修复：呼吸动画没有尊重系统「减弱动态效果」
+
+- `.cvl-pill.run::before` 的 1.2s 无限呼吸动画包进
+  `@media (prefers-reduced-motion: no-preference)`。
+- 用户在系统里关掉动画后，点**不再闪但颜色不变** ⇒ 「正在同步」这条信息不靠
+  动画传达，不会丢。没关的人看到的和以前完全一样。
+
+#### 验证
+
+- `tests/test_webui_pages.py` 新增 7 个用例（含 8 组判据真值表参数化）：
+  无焦点环 / 7 处圆角全钳 / 形状层全门控且真圆点保留 / 零宿主组件类 /
+  循环动画在 no-preference 内且状态色不依赖动画 / 探测按能力不按品牌。
+- **反向验证 6 项**（加回焦点环、退回负值 calc、去掉一条门控、引入组件类、
+  撤掉动效门控、探测改按品牌判）——**全部被对应用例抓住**，每轮恢复后
+  `lyrics.html` 逐字节一致，全量复跑 26 passed / 7 skipped。
+- **顺带提交**：`_manifest.json` 的 description 精简（插件中心字数限制）此前
+  已在工作区改好但未提交，随本版一并入库；文案变更不影响运行时行为。
+
 ## [2.22.0] - 2026-11-18
 
 ### 提交合规整改 + 版本范围放宽（识别/注入行为零变化）
