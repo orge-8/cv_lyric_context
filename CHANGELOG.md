@@ -9,6 +9,35 @@
 
 ---
 
+## [2.23.1] - 2026-11-28
+
+### 修复：点歌工具「不在线」恒误报（主信号改为 tool_definitions）
+
+- **病灶**：`_probe_play_tool` 用 `ctx.api.list(plugin_id=...)` 判定
+  `search_and_play_music` 是否在线。它返回的是**插件组件枚举**，不是本轮发给
+  模型的工具表，对 `github.orge-8.music-request` 恒为空 → 每 5 分钟（TTL）
+  报一次「不在线」，注入文案被降级成「不指定工具名」。
+  2026-11-28 15:51 真机实锤：同一轮 `search_and_play_music` 被成功调用并发出
+  音频文件，该告警照报，且此前已连续误报约两小时。
+- **改法**：新增 `play_tool_names_from_definitions()` 与 `_resolve_play_tool()`，
+  主信号改为 `maisaka.planner.before_request` 载荷里的 `tool_definitions`。
+  Host 只把 `visibility=visible` 的工具序列化进该数组
+  （`reasoning_engine._build_action_tool_definitions`），故「工具名在不在数组里」
+  严格等价于「模型能不能发起调用」：零额外 RPC、无 TTL 滞后。
+- `api.list` 探测降为**载荷缺失时的兜底**（老 Host / 非 items 协议），行为与
+  v2.19.0 一致；其日志补注「api.list 兜底探测」，避免再次被误读为工具状态。
+- 日志改为**仅在结论翻转时打一条**，不再每 5 分钟刷屏。
+- 兼容两种序列化形状：OpenAI 嵌套 `{"function": {"name": ...}}` 与扁平
+  `{"name": ...}`；列表非空但一个名字都解析不出时返回 `None`（保持现状），
+  不误判为「不可用」。
+
+### 未改
+
+- 注入文案措辞、降级分支、字符预算、命中缓存逻辑均未动；`_probe_play_tool`
+  的签名与 TTL 语义保持原样，原有探测测试全部继续通过。
+
+---
+
 ## [2.23.0] - 2026-11-23
 
 ### 歌词页方角主题跟随（新能力，条件生效）+ 删无效焦点环 + 两项无障碍/健壮性修复

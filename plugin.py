@@ -99,14 +99,52 @@ _MIN_PURE_REPETITION_CHARS = 4
 # 注入内容标记，用于识别"本次请求已经注入过"，避免重试时重复叠加
 INJECT_MARKER = "【歌词识别】"
 
-# 点歌联动探测（v2.19.0 P1-D）：注入前用 api.list 确认点歌插件的
-# search_and_play_music 工具真的在线，不在线就降级为「不指定工具名」文案，
-# 免得规划器去调一个不存在的工具。TTL 5 分钟——点歌插件启停不频繁，
-# 每次注入都发 RPC 太浪费；探测失败/老 Host 无代理时保持现状（不降级）。
+# 点歌联动探测（v2.19.0 P1-D，v2.23.1 换主信号）：注入前确认点歌插件的
+# search_and_play_music 是否**真的能被规划器调用**，不能就降级为「不指定
+# 工具名」文案，免得规划器去调一个调不动的工具。
+#
+# v2.23.1 起主信号改为 planner.before_request 载荷里的 tool_definitions——
+# 它就是本轮真正发给模型的 tools 数组（Host 只序列化 visibility=visible 的
+# 工具），"在不在里面"即"模型能不能调"，语义精确且零额外 RPC。
+# 此前（v2.19.0~2.23.0）用 ctx.api.list 探测：它枚举的是插件组件而非本轮
+# 工具表，对 music-request 恒为空 → 每 5 分钟误报「不在线」。2026-11-28
+# 真机实锤：同一轮工具被成功调用，该告警照报。api.list 仅作载荷缺失时的兜底。
 _PLAY_PROVIDER_PLUGIN_ID = "github.orge-8.music-request"
 _PLAY_TOOL_COMPONENT = "search_and_play_music"
 _PLAY_PROBE_TTL_SECONDS = 300.0
 _PLAY_PROBE_TIMEOUT_SECONDS = 3.0
+
+
+def play_tool_names_from_definitions(definitions: Any) -> set[str] | None:
+    """从 planner.before_request 载荷的 tool_definitions 里取出工具名集合。
+
+    Host 用 ``ToolOption.to_openai_function_schema()`` 序列化，形如
+    ``{"type": "function", "function": {"name": ...}}``；这里同时兼容扁平
+    ``{"name": ...}``（旧 Host 与测试桩）。
+
+    Returns:
+        None: 载荷不可用（不是列表、或有条目但一个名字都解析不出）——调用方
+            应回落到其它探测方式。空集合表示「本轮确实没有工具」，两者语义
+            不同，不可混用。
+    """
+    if not isinstance(definitions, list):
+        return None
+    names: set[str] = set()
+    for entry in definitions:
+        if not isinstance(entry, dict):
+            continue
+        name = ""
+        function = entry.get("function")
+        if isinstance(function, dict):
+            name = str(function.get("name") or "")
+        if not name:
+            name = str(entry.get("name") or "")
+        name = name.strip()
+        if name:
+            names.add(name)
+    if definitions and not names:
+        return None
+    return names
 
 # 回复侧注入预算（v2.15.1）。注入走宿主 extra_prompt，与别的插件（如 life-frequency
 # 的生活摘要）共用同一条通道，不能无限占。超预算时**截断自己的文本**而不是放弃注入：
@@ -1513,6 +1551,8 @@ class CVLyricContextPlugin(VCPediaMixin, VCPediaWebUIMixin, MaiBotPlugin):
         self._warned_bad_position = False
         # 点歌工具可用性探测缓存：(探测时间戳, 是否在线)；None=尚未探测
         self._play_probe: tuple[float, bool] | None = None
+        # 上一次由 tool_definitions 得出的可见性结论，仅用于抑制重复日志
+        self._play_tool_visible: bool | None = None
 
     # ---------- 生命周期 ----------
 
@@ -2428,8 +2468,39 @@ class CVLyricContextPlugin(VCPediaMixin, VCPediaWebUIMixin, MaiBotPlugin):
         suffix = " ".join(parts)
         return f"{name} {suffix}".strip() if suffix else name
 
+    async def _resolve_play_tool(self, definitions: Any) -> bool | None:
+        """判定本轮规划器能否调用点歌工具。
+
+        主信号是 planner.before_request 载荷里的 ``tool_definitions``——它就是
+        本轮实际发给模型的 tools 数组，因此「工具名在不在里面」等价于「模型能
+        不能发起调用」。载荷缺失（老 Host / 非 items 协议）时才回落
+        :meth:`_probe_play_tool` 的 api.list 兜底探测。
+
+        返回 True=可调用 / False=确认不可调用（注入文案降级）/ None=无法判定
+        （保持现状，不降级）。
+        """
+        names = play_tool_names_from_definitions(definitions)
+        if names is None:
+            return await self._probe_play_tool()
+        available = _PLAY_TOOL_COMPONENT in names
+        if self._play_tool_visible != available:
+            self._play_tool_visible = available
+            self.ctx.logger.info(
+                "点歌工具 %s %s（依据本轮 tool_definitions，共 %d 个工具）",
+                _PLAY_TOOL_COMPONENT,
+                "可用"
+                if available
+                else "不在本轮 tools 数组内（deferred 或未加载），注入降级为不指定工具名",
+                len(names),
+            )
+        return available
+
     async def _probe_play_tool(self) -> bool | None:
-        """探测点歌插件的 search_and_play_music 是否在线（TTL 缓存）。
+        """api.list 兜底探测：search_and_play_music 是否在线（TTL 缓存）。
+
+        **仅在 tool_definitions 载荷缺失时使用**（v2.23.1 起降为兜底）。它枚举的
+        是插件组件而非本轮工具表，与「模型能不能调」不是同一回事，对
+        music-request 会恒返回空列表——不要把它当成工具可见性的判据。
 
         返回 True=在线 / False=确认不在线 / None=无法判定（老 Host 无
         api 代理、RPC 异常等）——无法判定时**保持现状**，不做降级，
@@ -2466,7 +2537,7 @@ class CVLyricContextPlugin(VCPediaMixin, VCPediaWebUIMixin, MaiBotPlugin):
         self._play_probe = (now, available)
         if not available:
             self.ctx.logger.info(
-                "点歌插件 %s 的 %s 不在线，注入降级为不指定工具名（TTL %ds）",
+                "点歌插件 %s 的 %s 不在线（api.list 兜底探测），注入降级为不指定工具名（TTL %ds）",
                 _PLAY_PROVIDER_PLUGIN_ID, _PLAY_TOOL_COMPONENT,
                 int(_PLAY_PROBE_TTL_SECONDS),
             )
@@ -2749,11 +2820,12 @@ class CVLyricContextPlugin(VCPediaMixin, VCPediaWebUIMixin, MaiBotPlugin):
         if not session_id:
             return {"action": "continue"}
 
-        # P1-D：注入前探测点歌工具可用性（TTL 5min 缓存）。只在联动开关
-        # 打开时探测；确认不在线 → 文案降级为不指定工具名；无法判定 → 保持现状。
+        # P1-D / v2.23.1：注入前判定点歌工具本轮能否被规划器调用。
+        # 主信号是本轮 tool_definitions；只在载荷缺失时才回落 api.list 探测。
+        # 确认不可调用 → 文案降级为不指定工具名；无法判定 → 保持现状。
         tool_available: bool | None = None
         if self.config.integration.play_tool_enabled:
-            tool_available = await self._probe_play_tool()
+            tool_available = await self._resolve_play_tool(kwargs.get("tool_definitions"))
 
         planner_text = self._build_planner_text(session_id, tool_available=tool_available)
         if not planner_text:

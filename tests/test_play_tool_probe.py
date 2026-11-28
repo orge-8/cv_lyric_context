@@ -1,13 +1,14 @@
 # -*- coding: utf-8 -*-
-"""点歌工具可用性探测与注入降级（v2.19.0 联动加固 P1-D）。
+"""点歌工具可用性判定与注入降级（v2.19.0 P1-D，v2.23.1 换主信号）。
 
 此前注入文案无条件写死 `search_and_play_music` 工具名：点歌插件没装/
 没启用时，规划器照着文案去调一个不存在的工具，白白浪费一轮决策。
 
-现在注入前用 api.list 探测（TTL 5min 缓存）：
-- 确认不在线 → 降级为「不指定工具名」文案（仍可点播，交给模型自选工具）；
-- 老 Host 无 api 代理 / RPC 异常 → **保持现状**（不降级，与旧版行为一致）；
-- 探测只读、3s 超时兜底，绝不拖慢注入主链路。
+v2.23.1 起主信号是 planner.before_request 载荷里的 `tool_definitions`
+（即本轮真正发给模型的 tools 数组）：
+- 工具名在里面 → 保留工具名；不在 → 降级为「不指定工具名」文案；
+- 载荷缺失（老 Host / 非 items 协议）→ 回落 api.list 兜底探测（TTL 5min）；
+- 两者都无法判定 → **保持现状**（不降级，与 v2.19.0 之前一致）。
 """
 
 from __future__ import annotations
@@ -225,3 +226,106 @@ def test_hook_probe_cached_across_injections() -> None:
     _run_hook(plug)
     _run_hook(plug)
     assert len(api.list_calls) == 1, "TTL 内多次注入只探测一次"
+
+
+# ---------- tool_definitions 主信号（v2.23.1） ----------
+
+
+def _openai_def(name: str = _TOOL) -> dict:
+    """Host 用 ToolOption.to_openai_function_schema() 序列化的形状。"""
+    return {
+        "type": "function",
+        "function": {"name": name, "description": "", "parameters": {}},
+    }
+
+
+def test_names_from_definitions_openai_shape() -> None:
+    names = _MOD.play_tool_names_from_definitions([_openai_def(), _openai_def("reply")])
+    assert names == {_TOOL, "reply"}
+
+
+def test_names_from_definitions_flat_shape() -> None:
+    assert _MOD.play_tool_names_from_definitions([{"name": _TOOL}]) == {_TOOL}
+
+
+def test_names_from_definitions_missing_payload() -> None:
+    """载荷缺失 → None（调用方回落 api.list），不能当成「没有工具」。"""
+    assert _MOD.play_tool_names_from_definitions(None) is None
+    assert _MOD.play_tool_names_from_definitions({"items": []}) is None
+    assert _MOD.play_tool_names_from_definitions("oops") is None
+
+
+def test_names_from_definitions_empty_list_means_no_tools() -> None:
+    """空列表 = 本轮确实没有工具，与 None（无法判定）语义不同。"""
+    assert _MOD.play_tool_names_from_definitions([]) == set()
+
+
+def test_names_from_definitions_unparsable_entries() -> None:
+    """有条目但一个名字都取不到 → None（形状不认识，别硬判不可用）。"""
+    assert _MOD.play_tool_names_from_definitions([{"type": "function"}]) is None
+    assert _MOD.play_tool_names_from_definitions([123, "x", None]) is None
+
+
+def test_resolve_prefers_definitions_without_rpc() -> None:
+    api = _FakeApi([])
+    plug = _plugin(api)
+    assert asyncio.run(plug._resolve_play_tool([_openai_def()])) is True
+    assert api.list_calls == [], "有 tool_definitions 时不该再发 api.list"
+
+
+def test_resolve_reports_absent_tool() -> None:
+    """工具不在本轮 tools 数组里 → False，且同样不发 RPC。"""
+    api = _FakeApi([_entry()])
+    plug = _plugin(api)
+    assert asyncio.run(plug._resolve_play_tool([_openai_def("reply")])) is False
+    assert api.list_calls == []
+
+
+def test_resolve_falls_back_when_payload_missing() -> None:
+    api = _FakeApi([_entry()])
+    plug = _plugin(api)
+    assert asyncio.run(plug._resolve_play_tool(None)) is True
+    assert len(api.list_calls) == 1
+
+
+def test_resolve_records_transition_state() -> None:
+    """结论只用于抑制重复日志：状态翻转后才更新。"""
+    plug = _plugin()
+    assert plug._play_tool_visible is None
+    asyncio.run(plug._resolve_play_tool([_openai_def()]))
+    assert plug._play_tool_visible is True
+    asyncio.run(plug._resolve_play_tool([_openai_def("reply")]))
+    assert plug._play_tool_visible is False
+
+
+def test_hook_uses_definitions_payload() -> None:
+    """载荷说工具可见 → 保留工具名，且完全不发 RPC。"""
+    api = _FakeApi([])
+    plug = _hit_plugin(api)
+    out = asyncio.run(
+        plug.inject_planner_context(
+            session_id="s1",
+            prompt="宿主原始 prompt",
+            tool_definitions=[_openai_def()],
+        )
+    )
+    text = (out.get("modified_kwargs") or {}).get("prompt") or ""
+    assert _TOOL in text
+    assert api.list_calls == []
+
+
+def test_hook_degrades_when_definitions_lack_tool() -> None:
+    """载荷里没有该工具（deferred/未加载）→ 降级，且不因 api.list 说在线而保留。"""
+    api = _FakeApi([_entry()])
+    plug = _hit_plugin(api)
+    out = asyncio.run(
+        plug.inject_planner_context(
+            session_id="s1",
+            prompt="宿主原始 prompt",
+            tool_definitions=[_openai_def("reply"), _openai_def("wait")],
+        )
+    )
+    text = (out.get("modified_kwargs") or {}).get("prompt") or ""
+    assert _TOOL not in text
+    assert "可点播查询" in text, "降级只去工具名，查询串要保留"
+    assert api.list_calls == []
