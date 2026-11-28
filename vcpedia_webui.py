@@ -94,10 +94,22 @@ class VCPediaWebUIMixin:
             "finished": False,
             "summary": "",
             "failures": [],
+            # v2.24.0：批量探测新增的计数
+            "probed": 0,
+            "unchanged": 0,
+            "changed": 0,
+            "degraded": 0,
+            "cached_skip": 0,
+            "archived": 0,
+            "requests": 0,
         }
         if stats is None:
             return state
-        done = int(stats.added + stats.updated + stats.failed + stats.notsong)
+        # processed 才是「已处理条数」；旧的 added+updated+failed+notsong 会漏掉
+        # 未变/负缓存命中的条目，批量模式下百分比永远到不了 100%
+        done = int(getattr(stats, "processed", 0)) or int(
+            stats.added + stats.updated + stats.failed + stats.notsong
+        )
         state.update({
             "total": int(stats.total),
             "done": done,
@@ -108,6 +120,13 @@ class VCPediaWebUIMixin:
             "failed": int(stats.failed),
             "finished": bool(stats.finished_at),
             "failures": [str(item)[:120] for item in list(stats.failures or [])[:_FAILURES_MAX]],
+            "probed": int(getattr(stats, "probed", 0)),
+            "unchanged": int(getattr(stats, "unchanged", 0)),
+            "changed": int(getattr(stats, "changed", 0)),
+            "degraded": int(getattr(stats, "degraded", 0)),
+            "cached_skip": int(getattr(stats, "cached_skip", 0)),
+            "archived": int(getattr(stats, "archived", 0)),
+            "requests": int(getattr(stats, "requests", 0)),
         })
         if stats.total:
             state["percent"] = round(min(100.0, done / stats.total * 100.0), 1)
@@ -138,7 +157,9 @@ class VCPediaWebUIMixin:
         if store is None:
             return {"ready": False, "reason": reason, "total": 0, "empty_lyrics": 0,
                     "coverage_percent": 0.0, "emotion_annotated": 0, "emotion_pending": 0,
-                    "last_sync": "从未同步", "categories": ""}
+                    "last_sync": "从未同步", "categories": "",
+                    "probe_enabled": False, "probe_last": "", "probe_next": "",
+                    "raw_archived": 0, "raw_pending": 0, "events_7d": {}}
         total = int(store.count())
         empty = int(store.count_empty_lyrics())
         try:
@@ -153,6 +174,17 @@ class VCPediaWebUIMixin:
         last_text = (
             time.strftime("%Y-%m-%d %H:%M", time.localtime(float(last))) if last else "从未同步"
         )
+        probe_last = store.meta_get("last_probe_at")
+        probe_next = store.meta_get("next_probe_at")
+        raw = {}
+        try:
+            raw = store.raw_stats()
+        except Exception:
+            raw = {"total": total, "archived": 0, "degraded": 0}
+        try:
+            events_7d = store.event_counts(time.time() - 7 * 86400)
+        except Exception:
+            events_7d = {}
         return {
             "ready": True,
             "reason": "",
@@ -164,6 +196,19 @@ class VCPediaWebUIMixin:
             "emotion_tags": ",".join(EMOTION_TAGS) if isinstance(EMOTION_TAGS, (list, tuple)) else "",
             "last_sync": last_text,
             "categories": "、".join(self._categories()) if hasattr(self, "_categories") else "",
+            # v2.24.0：自动探测与存档覆盖率
+            "probe_enabled": bool(getattr(self.config.crawler, "probe_enabled", False)),
+            "probe_last": (
+                time.strftime("%Y-%m-%d %H:%M", time.localtime(float(probe_last)))
+                if probe_last else ""
+            ),
+            "probe_next": (
+                time.strftime("%Y-%m-%d %H:%M", time.localtime(float(probe_next)))
+                if probe_next else ""
+            ),
+            "raw_archived": int(raw.get("archived", 0)),
+            "raw_pending": max(0, int(raw.get("total", total)) - int(raw.get("archived", 0))),
+            "events_7d": {str(k): int(v) for k, v in events_7d.items()},
         }
 
     @API("lyrics.search", description="按歌名/歌手/UP主或歌词片段检索曲库", version="1")

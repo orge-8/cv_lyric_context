@@ -199,6 +199,8 @@ def test_group_blocks_follow_order():
         if group not in seen_groups:
             seen_groups.append(group)
     assert seen_groups[0] == "", "权限字段（无组）必须排第一块"
-    assert seen_groups[1:] == ["爬取来源", "请求与失败策略", "SSL 证书"], (
+    # 「自动探测」是 v2.24.0 新增的独立块，排在证书块之后：
+    # 它默认关闭、且是唯一会在无人操作时联网的开关，单独成块便于一眼找到。
+    assert seen_groups[1:] == ["爬取来源", "请求与失败策略", "SSL 证书", "自动探测"], (
         f"分组块顺序异常: {seen_groups}"
     )

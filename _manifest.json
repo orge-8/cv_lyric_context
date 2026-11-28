@@ -1,7 +1,7 @@
 {
   "manifest_version": 2,
   "id": "org.mai-mai.cv-lyric-context",
-  "version": "2.23.1",
+  "version": "2.24.0",
   "name": "中V歌词识别 · 歌曲库",
   "description": "入站消息命中中文 VOCALOID 歌词时，向规划器与回复器两条 LLM 链路注入歌曲名/歌手/P主，让 bot 接住歌词话题。内置 3412 首中V词库，可投喂 .txt/.lrc 扩充或从 VCPedia 同步 4000+ 首；「/歌词」命令或聊天直接查询，LLM 可按对话氛围推荐歌曲。可选点歌联动：提示规划器调用 music-request 把识别出的歌发到当前会话。同步/补歌词等重任务默认关闭，需先配 crawler.sync_admin_ids。",
   "author": {

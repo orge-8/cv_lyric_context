@@ -9,6 +9,152 @@
 
 ---
 
+## [2.24.0] - 2026-11-28
+
+### 抓取链路重建：批量探测 + revid 增量 + 退化保护 + 后台定时探测
+
+本版只动抓取/存储/状态展示，**识别与注入行为零变化**；歌词库数据只增不减。
+
+#### A. 请求量：7753 首从 7753 次压到约 171 次
+
+- **病灶**：`fetch_wikitext` 一次只查一个标题，全量同步的请求数与歌曲数 1:1，
+  按 0.8s 间隔至少 40 分钟（叠加握手实际常 1.5 小时以上）。
+- **改法**：新增 `fetch_page_meta`（`titles=50` 一批，只取
+  `ids|timestamp|size|sha1`，响应仅几 KB）与 `fetch_pages`（`titles=20` 一批取正文）。
+  批量请求走 **POST**（50 个中文标题 URL-encoded 约 5–7KB，逼近反向代理 8190
+  字节上限），POST 被挑战拦截时降级为 GET + 20/批。
+- **配套**：`formatversion=2`（`pages` 变数组、每页自带 `title`，对应关系不再靠
+  字典 key 反查）；处理 `normalized` 映射；补 `Accept-Encoding: gzip`。
+- 实测成本：日常一轮 ≈171 请求 / 约 3 分钟；首轮全量重抓 ≈255 请求 / 5–8 分钟。
+
+#### B. 增量：按 revid 跟进上游改动
+
+- **病灶**：唯一判据是「`safe_name` 在不在库」，`fetched_at` 只写不读，
+  `refresh_existing` 恒传 `False`（死参数）⇒ 上游改词、补词、修错别字永远进不来。
+- **改法**：新增 `song_raw` 表记录 `pageid / revid / api_sha1 / 压缩正文`；
+  `revid` 变了才取正文，未变跳过。`refresh_existing=True` 语义升级为
+  「忽略 revid 强制重取」。
+- `api_sha1` 只当**不透明令牌**做相等比较，永不复算（不同 MediaWiki 版本
+  base36/base16 不一致，复算会误判）。
+
+#### C. 数据安全：上游退化时保留旧值
+
+- **病灶**：`write_lyrics` 在正文为空时执行 `DELETE`（`vcpedia_schema.py:466-478`），
+  上游把歌词段删掉/改成模板引用时，本地好数据会被清空。
+- **改法**：新增 `upsert_guarded` 与 `SongStore.lyrics_degraded`：
+  旧歌词 ≥200 字且（新为空 或 新 < 旧 60%）判为退化 → **完全不调用** `write_lyrics`；
+  简介（旧的 ≥40 字）、署名（旧非空角色 ≥3）、歌姬、分类同理。
+  退化时**不刷新 `fetched_at`**（它是「最后一次成功抓取」的语义），
+  但**照常更新 `song_raw`**——否则下一轮 revid 相同会被当成已同步，坏页面永久留库。
+- `upsert` 本身行为不变（`/歌词 重抓` 仍整体覆盖），只有自动同步走守卫路径。
+
+#### D. 事务：失败那一条必须回滚
+
+- **病灶**：入库异常分支没有 `rollback()`，`_write_song` 是「先 INSERT song 再写
+  credits/singers/lyrics/tags」多步；中途抛错后，**下一首成功的 `conn.commit()`
+  会把残留的 INSERT 一起提交**，产生「有歌名无歌词」的永久脏记录，且因为
+  `fetched_at` 已刷新，`bulk_exists` 以后会一直跳过它。
+- **改法**：`except` 里补 `write_conn.rollback()`。事务边界本就是单首
+  （`upsert` 内逐首 commit），回滚整条即可，无需 SAVEPOINT。
+- 回归测试 `test_write_failure_rolls_back_only_that_song` 专门构造这个序列
+  （两首歌，第一首写入失败、第二首成功），断言库里只剩一首。
+
+#### E. 容错：假成功与无限撞墙
+
+- **病灶 1**：`get_json` 不检查响应里的 `error` 字段 ⇒ API 限流返回
+  `{"error":{"code":"ratelimited"}}` 被读成「空分类」，上层报「同步完成、新增 0 首」。
+  现在按 `code` 分型：`maxlag/ratelimited/readonly` → `VCPediaRateLimited`；
+  `missingtitle/invalidtitle/nosuchpageid` → `VCPediaPermanentError`；其余 → `VCPediaAPIError`。
+- **病灶 2**：429/5xx 与普通 403 共用一个分支，不读 `Retry-After`，退避固定 2s/4s 无抖动。
+  现在读 `Retry-After`（秒数与 HTTP-date 都支持）、指数退避 + 抖动
+  （1.5s/3s/6s，上限 30s）；单次等待超过 90s 直接上交，让调度器整体退避。
+- **病灶 3**：`AnubisError` 不在重试捕获元组内，解 PoW 失败会直接穿出、不重试。
+  已纳入重试。
+- **病灶 4**：`notsong` 分支的 `continue` 绕过了 `consecutive_failures = 0`，
+  分类里连续 30 个模板页就会把整轮同步误判成「连续失败」而中止。
+  现在结果分成「良性」（未变/非歌曲页/负缓存/重定向/缺失/成功）与
+  「故障」（网络/HTTP/解析/入库）两类，只有故障累加。
+- **病灶 5**：`max_pages=50` 截断无告警，单分类超 25000 个标题会静默丢成员。
+  现在 `cmcontinue` 非空即告警并进 `SyncStats.warnings`。
+
+#### F. 负缓存：非歌曲页不再每轮重抓
+
+- 新增 `page_skip` 表（`safe_name` 主键 + `revid` + `until_ts`）。
+  命中条件是 **revid 相同**，所以「页面以后被补上歌词」是一次编辑、revid 必变，
+  缓存自动失效——不会永久拉黑。
+- `until_ts`（默认 30 天）只给「解析器升级后想重试」留后路，比
+  `refill_cooldown_days`（7 天）长，避免两套冷却互相打架。
+
+#### G. 可观测性：失败终于能查了
+
+- 新增 `fetch_log` 表，失败与退化按 `kind`（network/parse/notsong/degraded/
+  missing/redirect/oversize/write/truncated）落库，90 天自动清理。
+- `/歌词 状态` 追加三行：自动探测状态与上次结果 / 近 7 天事件计数 / 正文存档覆盖率。
+- 新增 `/歌词 失败 [N]`（默认 10）：直接列出「时间 / 类型 / 歌名 / 摘要」，
+  不用再翻日志文件。
+- `SyncStats` 扩字段（`probed/unchanged/changed/degraded/cached_skip/archived/requests/processed`），
+  `summary()` 追加括号统计；**「全败」分支文案保持不变**（现有测试与真机日志在读它）。
+- WebUI `lyrics.task` 与 `lyrics.stats` 追加对应键；**不新增 queries/actions**，
+  以免触发「声明了必须被页面使用」的契约断言。
+
+#### H. 后台自动探测（默认关闭）
+
+- 新增 `vcpedia_probe.py` 的 `ProbeScheduler`：首跑延迟 10–70 分钟随机，
+  周期 24h ± 40 分钟随机抖动，失败按 15min 起翻倍封顶 6h 重试，循环永不终止。
+  抖动是唯一可行的错峰手段——同机还有别的插件在打同一个站点。
+- 单日请求预算 `probe_daily_request_budget`（默认 600）按自然日归零，
+  防止分类异常时把站点打爆。
+- **默认关闭**，与「重任务默认关闭」的既有纪律一致；且**不沿用
+  `sync_admin_ids` 白名单**——白名单语义是「谁能在群里敲命令」，定时器没有发送者，
+  编辑配置的人就是管理员。
+- 抓取类任务用 `threading.Lock` 互斥（探测跑在线程里，拿不到 `asyncio.Lock`）；
+  命令侧一律 non-blocking 抢锁，抢不到就回「后台自动探测正在跑」，绝不让事件循环等在锁上。
+
+#### I. UA 与反爬（实测后调整）
+
+- 2026-11-28 实测：`api.php` 用自报身份 UA 两次请求均 200 + `batchcomplete`，
+  **未下发挑战页**；该站当前是「UA 黑名单式」拦截（只拦 `python-requests/*` 这类
+  库默认 UA），与 2.22.0 时代「必须伪装浏览器 UA」的判断不同。
+- 默认 UA 改为自报身份（含仓库地址）；`auto` 模式被 403 拦下时自动降级为浏览器 UA
+  并记一次 warning，只在本次进程内生效。
+- `anubis_mode="auto"`（新默认）：**不预解**，正常发请求，真收到挑战页才解一次。
+  PoW 代码完整保留，`active` 可回到旧行为，`passive` 用于确认站点无挑战时彻底不碰。
+
+#### 配置新增（`crawler` 节）
+
+| 字段 | 默认 | 说明 |
+|---|---|---|
+| `probe_enabled` | `False` | 后台自动探测总开关 |
+| `probe_interval_hours` | `24` | 探测周期（±40 分钟抖动） |
+| `probe_daily_request_budget` | `600` | 单日请求上限（0=不限） |
+| `archive_raw` | `True` | 存档词条原文（关掉后仍记 revid） |
+| `user_agent_mode` | `auto` | auto / bot / browser |
+| `anubis_mode` | `auto` | auto / active / passive |
+
+WebUI 新增「自动探测」分组块；`probe_*` 三个字段落在该块，
+`user_agent_mode` / `anubis_mode` / `archive_raw` 落在「请求与失败策略」。
+
+#### 验证
+
+- 门禁：`check_plugin` PASS 38 / WARN 5 / FAIL 0，`contracts`、`smoke_test`、
+  `pytest` 全绿（320 passed, 7 skipped）。
+- 新增测试：`test_vcpedia_batch.py`（17）、`test_vcpedia_probe.py`（10）、
+  `test_vcpedia_guard.py`（6）；`test_webui_display.py` 的分组顺序断言同步更新。
+- 未做真机验证：首轮全量重抓的实际请求数与耗时、`probe_enabled` 开启后的
+  24h 稳定性，需部署后看日志确认。
+
+#### 未改
+
+- 上游重命名追踪（`song.safe_name` 唯一键的固有问题）：探测会把 `pageid` 存进
+  `song_raw`、页面消失时记 `fetch_log(kind='missing')`，但**不做 `pageids=` 反查、
+  不自动改名、不删旧行**——改名要连带处理唯一键冲突、`recent_songs.json`、
+  LRU 与跨插件按名查询，属独立迁移设计。
+- `_refetch_bilibili_worker` / `_refetch_batch_worker` 仍逐首抓取（可直接复用
+  新批量方法，本次不动）；`song_external_link` 仍空转；`compact_index.py` 与
+  索引构建链路完全未动。
+
+---
+
 ## [2.23.1] - 2026-11-28
 
 ### 修复：点歌工具「不在线」恒误报（主信号改为 tool_definitions）

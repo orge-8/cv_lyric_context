@@ -1349,9 +1349,47 @@ class CrawlerSection(PluginConfigBase):
             "避免它们堵在队首被反复重抓（0 表示每次都重抓）"
         ),
     )
+    user_agent_mode: str = Field(
+        default="auto",
+        description=(
+            "请求身份：auto = 先用自报身份，被 403 拦下时自动降级为浏览器 UA；"
+            "bot = 只用自报身份；browser = 只用浏览器 UA"
+        ),
+    )
+    anubis_mode: str = Field(
+        default="auto",
+        description=(
+            "反爬挑战处理：auto = 不预先解题，真的收到挑战页才解一次；"
+            "active = 每次建连先探测并预解；passive = 永不解题，只报错"
+        ),
+    )
+    archive_raw: bool = Field(
+        default=True,
+        description=(
+            "是否把抓到的词条原文压缩存档（song_raw 表）。"
+            "开着可以在不重新爬站的前提下重跑解析规则，代价是曲库文件增大几十 MB；"
+            "关掉后仍记录 revid，增量比对不受影响"
+        ),
+    )
     ca_bundle: str = Field(
         default="",
         description="CA 证书文件路径（PEM）。网络出口有中间人代理导致证书错误时，填代理根证书（在系统根证书库之上追加信任，证书校验仍开启）",
+    )
+    probe_enabled: bool = Field(
+        default=False,
+        description=(
+            "启用后台自动探测：按周期批量比对上游 revid，发现词条被改动就自动更新对应歌曲。"
+            "一轮约 170 个请求（7753 首按 50 首/批探测）。默认关闭——"
+            "这是唯一会在没人操作时自己联网的功能"
+        ),
+    )
+    probe_interval_hours: float = Field(
+        default=24.0, ge=1.0, le=168.0,
+        description="自动探测周期（小时），实际间隔会随机浮动 ±40 分钟以错峰",
+    )
+    probe_daily_request_budget: int = Field(
+        default=600, ge=0, le=100000,
+        description="自动探测单日请求上限（0 表示不限）。防止分类异常时把站点打爆",
     )
 
 
@@ -3021,7 +3059,13 @@ _WEBUI_FIELD_GROUPS: dict = {
         "max_fail": "请求与失败策略",
         "sync_batch_limit": "请求与失败策略",
         "refill_cooldown_days": "请求与失败策略",
+        "user_agent_mode": "请求与失败策略",
+        "anubis_mode": "请求与失败策略",
+        "archive_raw": "请求与失败策略",
         "ca_bundle": "SSL 证书",
+        "probe_enabled": "自动探测",
+        "probe_interval_hours": "自动探测",
+        "probe_daily_request_budget": "自动探测",
     },
     "emotion": {
         "llm_task": "模型配置",
@@ -3058,6 +3102,12 @@ _WEBUI_LABEL_OVERRIDES: dict = {
     "play_tool_enabled": "启用点歌联动提示",
     "play_tool_hint": "自定义点歌提示追加",
     "max_play_candidates": "可点播查询串条数",
+    "probe_enabled": "启用后台自动探测",
+    "probe_interval_hours": "探测周期（小时）",
+    "probe_daily_request_budget": "单日请求上限",
+    "archive_raw": "存档词条原文",
+    "user_agent_mode": "请求身份",
+    "anubis_mode": "反爬挑战处理",
 }
 
 #: 格式敏感字段的占位提示（可视化模式输入框灰字，不改校验语义）。

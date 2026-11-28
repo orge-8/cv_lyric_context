@@ -3,8 +3,9 @@
 从 VCPedia（https://vcpedia.cn）爬取中V歌曲词条，落到本地 SQLite，
 供 /歌词 系列命令、LLM 工具查询，并扩充 cv_lyric_context 的歌词识别库。
 
-站点启用 Anubis PoW 反爬，api.php 明文请求一律 403，
-由 vcpedia_client 完成解题与 cookie 复用。
+站点前段挂有 Anubis。2026-11-28 实测：拦截策略是 UA 黑名单式，自报身份的
+bot UA 可直接访问 api.php；因此默认 ``anubis_mode="auto"``——不预解，只有真
+收到挑战页时才解一次（PoW 代码保留）。
 
 本模块被 cv_lyric_context 的 plugin.py 以多继承方式混入
 （class CVLyricContextPlugin(VCPediaMixin, MaiBotPlugin)）；
@@ -13,6 +14,7 @@
 
 import asyncio
 import random
+import threading
 import time
 from pathlib import Path
 from typing import Any, List, Optional
@@ -22,7 +24,8 @@ from maibot_sdk.types import ToolParameterInfo, ToolParamType
 
 from emotion_annotate import build_prompt, extract_llm_text, parse_tags
 from singer_check import check_singer
-from vcpedia_client import USER_AGENT, VCPediaClient, VCPediaError
+from vcpedia_client import VCPediaClient, VCPediaError
+from vcpedia_probe import ProbeScheduler
 from vcpedia_store import EMOTION_TAGS, SongStore
 from vcpedia_sync import SyncStats, VCPediaSyncer, build_record
 from vcpedia_wikitext_parser import parse_bilibili_id, parse_wikitext
@@ -90,6 +93,13 @@ class VCPediaMixin:
     _sync_stats: Optional[SyncStats]
     _sync_stream: str
     _refetch_stop: bool
+    _probe: Optional[ProbeScheduler]
+    _probe_start_task: Optional[asyncio.Task]
+    #: 抓取类任务互斥锁。用 threading.Lock 而非 asyncio.Lock：探测跑在线程里，
+    #: 拿不到 asyncio 原语；命令侧一律 non-blocking 抢锁，抢不到就回「占用中」，
+    #: 绝不让事件循环等在锁上。
+    _fetch_lock: threading.Lock
+    _probe_restart: bool
 
     # ---------- 生命周期（由宿主调用） ----------
 
@@ -123,10 +133,115 @@ class VCPediaMixin:
                 "装的还是旧模块；请完整重启 MaiBot（WebUI 禁用/启用不够）。", note
             )
         self._refetch_stop = False
+        self._probe = None
+        self._probe_restart = False
+        if not getattr(self, "_fetch_lock", None):
+            self._fetch_lock = threading.Lock()
+        # 后台自动探测：默认关闭，需在配置里显式打开（重任务不默认联网）
+        try:
+            self._start_probe()
+        except Exception as exc:  # noqa: BLE001 - 探测起不来不能把插件拖挂
+            self.ctx.logger.warning("VCPedia: 自动探测启动失败: %s", exc)
+
+    # ---------- 后台自动探测 ----------
+
+    def _probe_enabled(self) -> bool:
+        """是否启用后台探测（缺配置字段时按关闭处理）。"""
+        return bool(getattr(self.config.crawler, "probe_enabled", False))
+
+    def _start_probe(self) -> None:
+        """按配置创建并启动调度器。"""
+        if not self._probe_enabled():
+            return
+        if self._probe is not None and self._probe.running:
+            return
+        self._probe = ProbeScheduler(
+            self._probe_once,
+            self.ctx.logger,
+            enabled=True,
+            interval_hours=float(
+                getattr(self.config.crawler, "probe_interval_hours", 24.0) or 24.0
+            ),
+            on_next=self._record_next_probe,
+        )
+        # start 是协程；在同步的 _vcpedia_init 里没法 await。任务必须留住引用，
+        # 否则可能在使用前被 GC 回收（CPython 只对持有引用的任务保证存活）。
+        try:
+            self._probe_start_task = asyncio.get_running_loop().create_task(self._probe.start())
+        except RuntimeError:
+            self.ctx.logger.debug("VCPedia: 无事件循环，自动探测未启动")
+
+    def _record_next_probe(self, next_at: float) -> None:
+        """记录下次探测时间，供 /歌词 状态 展示。"""
+        try:
+            self.store.meta_set("next_probe_at", str(next_at))
+        except Exception as exc:  # noqa: BLE001
+            self.ctx.logger.debug("VCPedia: 记录下次探测时间失败: %s", exc)
+
+    def _probe_once(self) -> None:
+        """跑一轮探测（同步，被调度器丢进线程）。"""
+        lock = getattr(self, "_fetch_lock", None)
+        if lock is None:
+            self._fetch_lock = lock = threading.Lock()
+        if not lock.acquire(blocking=False):
+            self.ctx.logger.info("VCPedia: 自动探测跳过本轮——有其他同步在跑")
+            return
+        try:
+            budget = int(getattr(self.config.crawler, "probe_daily_request_budget", 600) or 0)
+            used = self._probe_budget_used()
+            if budget > 0 and used >= budget:
+                self.ctx.logger.info(
+                    "VCPedia: 自动探测跳过——今日请求预算已用尽（%d/%d）", used, budget
+                )
+                return
+            self.ctx.logger.info("VCPedia: 自动探测开始")
+            syncer = self._get_syncer()
+            stats = syncer.run(
+                self._categories(),
+                int(self.config.crawler.category_depth),
+                0,
+                False,
+                mode="probe",
+            )
+            self._sync_stats = stats
+            self._probe_budget_add(int(getattr(stats, "requests", 0) or 0))
+            self.ctx.logger.info("VCPedia: 自动探测结束——%s", stats.summary())
+            for line in stats.warnings:
+                self.ctx.logger.warning("VCPedia: %s", line)
+        except Exception as exc:  # noqa: BLE001 - 由调度器退避重试
+            self.ctx.logger.warning("VCPedia: 自动探测失败: %s", exc)
+        finally:
+            lock.release()
+
+    def _probe_budget_used(self) -> int:
+        """今日已用请求数（按本地日期做键，跨天自动复位）。"""
+        try:
+            if self.store.meta_get("probe_budget_date") != time.strftime("%Y-%m-%d"):
+                return 0
+            return int(self.store.meta_get("probe_budget_used") or 0)
+        except Exception:  # noqa: BLE001
+            return 0
+
+    def _probe_budget_add(self, count: int) -> None:
+        """累加今日请求数。"""
+        if count <= 0:
+            return
+        try:
+            used = self._probe_budget_used()
+            self.store.meta_set("probe_budget_date", time.strftime("%Y-%m-%d"))
+            self.store.meta_set("probe_budget_used", str(used + int(count)))
+        except Exception as exc:  # noqa: BLE001
+            self.ctx.logger.debug("VCPedia: 记录请求预算失败: %s", exc)
 
     async def _vcpedia_shutdown(self) -> None:
-        """停止后台同步并释放资源。宿主的 on_unload 调用。"""
+        """停止后台同步/探测并释放资源。宿主的 on_unload 调用。"""
         self._refetch_stop = True
+        if self._probe is not None:
+            try:
+                await self._probe.stop()
+            except Exception as exc:  # noqa: BLE001
+                self.ctx.logger.debug("VCPedia: 停止自动探测时忽略异常: %s", exc)
+            self._probe = None
         if self._syncer:
             self._syncer.stop()
         if self._sync_task and not self._sync_task.done():
@@ -143,12 +258,33 @@ class VCPediaMixin:
         self.ctx.logger.info("歌词库已卸载")
 
     def _vcpedia_on_config_update(self, version: str) -> None:
-        """站点/限速变化后重建客户端。宿主的 on_config_update 调用。"""
+        """站点/限速变化后重建客户端，并重启自动探测。宿主的 on_config_update 调用。"""
         self.ctx.logger.info("歌词库: 配置已更新: version=%s", version)
         self._client = None
         self._syncer = None
         if self._store is None and self.config.plugin.enabled:
             self._vcpedia_init()
+            return
+        # 探测开关/周期可能被改：停掉旧任务再按新配置启动。这里是同步函数，
+        # 只能起一个协程去做「先停后起」。
+        try:
+            asyncio.get_running_loop().create_task(self._reload_probe())
+        except RuntimeError:
+            self.ctx.logger.debug("VCPedia: 无事件循环，跳过自动探测重启")
+
+    async def _reload_probe(self) -> None:
+        """按最新配置重启自动探测。"""
+        if self._probe is not None:
+            try:
+                await self._probe.stop()
+            except Exception as exc:  # noqa: BLE001
+                self.ctx.logger.debug("VCPedia: 停止旧探测任务异常: %s", exc)
+            self._probe = None
+        if self._store is not None:
+            try:
+                self._start_probe()
+            except Exception as exc:  # noqa: BLE001
+                self.ctx.logger.warning("VCPedia: 重启自动探测失败: %s", exc)
 
     # ---------- 内部工具 ----------
 
@@ -282,13 +418,16 @@ class VCPediaMixin:
 
     def _get_client(self) -> VCPediaClient:
         if self._client is None:
+            crawler = self.config.crawler
             self._client = VCPediaClient(
-                base_url=self.config.crawler.base_url,
+                base_url=crawler.base_url,
                 cookie_file=Path(self.ctx.paths.data_dir) / COOKIE_FILE,
-                timeout=float(self.config.crawler.timeout),
-                interval=float(self.config.crawler.request_interval),
+                timeout=float(crawler.timeout),
+                interval=float(crawler.request_interval),
                 logger=self.ctx.logger,
-                ca_bundle=str(self.config.crawler.ca_bundle or ""),
+                ca_bundle=str(crawler.ca_bundle or ""),
+                user_agent_mode=str(getattr(crawler, "user_agent_mode", "auto") or "auto"),
+                anubis_mode=str(getattr(crawler, "anubis_mode", "auto") or "auto"),
             )
         return self._client
 
@@ -302,6 +441,7 @@ class VCPediaMixin:
                 # 每首回调一次，/歌词 状态 才能看到实时进度（回调只是记个引用，很便宜）
                 progress_every=1,
                 progress_cb=self._on_sync_progress,
+                archive_raw=bool(getattr(self.config.crawler, "archive_raw", True)),
             )
         return self._syncer
 
@@ -394,7 +534,9 @@ class VCPediaMixin:
         ]
         if running and self._sync_stats:
             stats = self._sync_stats
-            done = stats.added + stats.updated + stats.failed + stats.notsong
+            # processed 是 v2.24.0 新增的「已处理条数」；旧的 added+updated+failed
+            # 口径在批量探测下会把「未变/负缓存命中」漏掉，进度永远到不了 100%。
+            done = stats.processed or (stats.added + stats.updated + stats.failed + stats.notsong)
             if stats.total:
                 lines.append(
                     f"同步进行中：已完成 {done}/{stats.total} "
@@ -405,6 +547,7 @@ class VCPediaMixin:
                 lines.append("同步进行中：正在枚举词条…")
         elif running:
             lines.append("同步进行中：正在枚举词条…")
+        lines.extend(self._probe_status_lines())
         if count == 0:
             lines.append("歌曲库为空，发送「/歌词 同步 100」先小批量试跑。")
         else:
@@ -447,6 +590,8 @@ class VCPediaMixin:
             return False, denied, 2
         if self._sync_task and not self._sync_task.done():
             return False, "已有同步任务在跑，发送「/歌词 取消」可中止", 2
+        if getattr(self, "_fetch_lock", None) is not None and self._fetch_lock.locked():
+            return False, "后台自动探测正在跑（约 3 分钟），请稍后重试", 2
 
         limit = self._matched_int(kwargs, "limit", text, 2)
         limit = limit or int(self.config.crawler.sync_batch_limit)
@@ -797,15 +942,108 @@ class VCPediaMixin:
     )
     async def cmd_cancel(self, stream_id: str = "", **kwargs: Any) -> tuple[bool, str, int]:
         del kwargs
-        if not self._sync_task or self._sync_task.done():
-            reply = "当前没有正在进行的同步/补歌词"
-        else:
-            if self._syncer:
-                self._syncer.stop()
+        cancelled = []
+        if self._syncer:
+            self._syncer.stop()
+        if self._sync_task and not self._sync_task.done():
             self._refetch_stop = True
             self._sync_task.cancel()
-            reply = "已请求中止同步/补歌词"
+            cancelled.append("同步/补歌词")
+        # 自动探测不占 _sync_task，要单独停（它的在途请求无法中断，
+        # 只能在批次边界退出，所以文案要说清"最多等一个批次"）
+        if self._probe is not None and self._fetch_lock.locked():
+            cancelled.append("自动探测")
+        if not cancelled:
+            reply = "当前没有正在进行的同步/补歌词"
+        elif "自动探测" in cancelled:
+            reply = (
+                f"已请求中止{'、'.join(cancelled)}；"
+                "最多还要等当前批次（≤20 首，约 45 秒）跑完"
+            )
+        else:
+            reply = f"已请求中止{'、'.join(cancelled)}"
         return await self._reply(stream_id, reply)
+
+    #: 事件类型的展示名（库里存英文 kind，给用户看中文）
+    _EVENT_LABELS = {
+        "network": "网络", "http": "HTTP", "api": "API", "parse": "解析",
+        "notsong": "非歌曲页", "degraded": "上游退化", "missing": "页面缺失",
+        "redirect": "重定向", "renamed": "改名", "oversize": "词条过大",
+        "write": "入库", "truncated": "分类截断", "cache": "缓存",
+    }
+
+    def _probe_status_lines(self) -> List[str]:
+        """自动探测 / 近期事件 / 正文存档三行（供 /歌词 状态）。"""
+        lines: List[str] = []
+        try:
+            if self._probe_enabled():
+                last = self.store.meta_get("last_probe_at")
+                last_text = (
+                    time.strftime("%m-%d %H:%M", time.localtime(float(last)))
+                    if last else "还没跑过"
+                )
+                nxt = self.store.meta_get("next_probe_at")
+                next_text = (
+                    time.strftime("%m-%d %H:%M", time.localtime(float(nxt)))
+                    if nxt else "待排期"
+                )
+                summary = self.store.meta_get("last_probe_summary") or ""
+                detail = summary[summary.index("（"):] if "（" in summary else ""
+                lines.append(
+                    f"自动探测：开启，上次 {last_text}{detail}，下次约 {next_text}"
+                )
+            else:
+                lines.append(
+                    "自动探测：关闭（要跟进上游改动，在配置里开启 crawler.probe_enabled，"
+                    "约 170 请求/天）"
+                )
+            counts = self.store.event_counts(time.time() - 7 * 86400)
+            if counts:
+                parts = [
+                    f"{self._EVENT_LABELS.get(k, k)} {v}"
+                    for k, v in sorted(counts.items(), key=lambda kv: -kv[1])
+                ]
+                lines.append(f"近 7 天事件：{'，'.join(parts)}")
+            else:
+                lines.append("近 7 天事件：无")
+            raw = self.store.raw_stats()
+            pending = max(0, raw["total"] - raw["archived"])
+            line = f"正文存档：已存 {raw['archived']}/{raw['total']} 首"
+            if pending:
+                line += f"（待补 {pending}）"
+            lines.append(line)
+        except Exception as exc:  # noqa: BLE001 - 状态页读不到也不能失败
+            lines.append(f"抓取状态：读取失败（{exc}）")
+        return lines
+
+    @Command(
+        "lyrics_failures",
+        description="查看最近的抓取失败与上游退化事件",
+        pattern=r"^\s*[/／]\s*歌词\s+(?:失败|故障|failures?)(?:\s+(?P<limit>\d+))?\s*$",
+    )
+    async def cmd_failures(
+        self, stream_id: str = "", text: str = "", **kwargs: Any
+    ) -> tuple[bool, str, int]:
+        limit = self._matched_int(kwargs, "limit", text, 2, maximum=50) or 10
+        try:
+            events = self.store.recent_events(limit)
+        except RuntimeError as exc:
+            return False, f"歌曲库不可用：{exc}", 2
+        except Exception as exc:  # noqa: BLE001
+            return False, f"读取失败记录出错：{exc}", 2
+        if not events:
+            return await self._reply(stream_id, "最近没有失败或退化记录。")
+        lines = [f"最近 {len(events)} 条抓取事件："]
+        for event in events:
+            stamp = time.strftime("%m-%d %H:%M", time.localtime(float(event.get("ts") or 0)))
+            label = self._EVENT_LABELS.get(str(event.get("kind")), str(event.get("kind")))
+            title = str(event.get("title") or "").strip() or "（无标题）"
+            detail = str(event.get("detail") or "").strip()
+            if len(detail) > 80:
+                detail = detail[:80] + "…"
+            lines.append(f"{stamp} [{label}] {title}：{detail}" if detail
+                         else f"{stamp} [{label}] {title}")
+        return await self._reply(stream_id, "\n".join(lines))
 
     @Command(
         "lyrics_search",
@@ -865,6 +1103,16 @@ class VCPediaMixin:
     async def _run_sync(self, limit: int) -> None:
         # syncer 的构造必须在 try 内：客户端/cookie 文件异常时若逃出任务，
         # 用户只看到「已开始同步」就再无回音，异常也没人 retrieve。
+        lock = getattr(self, "_fetch_lock", None)
+        if lock is None:
+            self._fetch_lock = lock = threading.Lock()
+        if not lock.acquire(blocking=False):
+            if self._sync_stream:
+                await self.ctx.send.text(
+                    "后台自动探测正在跑（约 3 分钟），请稍后重试。", self._sync_stream
+                )
+            self._sync_stream = ""
+            return
         try:
             syncer = self._get_syncer()
             categories = self._categories()
@@ -886,6 +1134,8 @@ class VCPediaMixin:
             if self._sync_stream:
                 await self.ctx.send.text(f"同步异常：{exc}", self._sync_stream)
             return
+        finally:
+            lock.release()
         stream = self._sync_stream
         self._sync_stream = ""
         if stream:

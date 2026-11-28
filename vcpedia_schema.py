@@ -255,6 +255,53 @@ CREATE TABLE IF NOT EXISTS sync_meta (
     key   TEXT PRIMARY KEY,
     value TEXT NOT NULL
 );
+
+-- 抓取链路改造（v2.24.0）新增三表。全部 IF NOT EXISTS，旧表不动、无需跑迁移。
+
+-- 最新一版的原文存档。主键直接复用 song.safe_name，省掉 join 时的 Python 侧归一化。
+-- 只留最新一版（不做历史）：目的是「改解析规则时不必重爬全站」，不是版本库。
+CREATE TABLE IF NOT EXISTS song_raw (
+    safe_name  TEXT PRIMARY KEY,
+    title      TEXT NOT NULL,
+    pageid     INTEGER,
+    revid      INTEGER NOT NULL DEFAULT 0,
+    api_sha1   TEXT    NOT NULL DEFAULT '',
+    size       INTEGER NOT NULL DEFAULT 0,
+    wikitext   BLOB,
+    state      TEXT    NOT NULL DEFAULT 'ok',
+    fetched_at REAL    NOT NULL DEFAULT 0,
+    updated_at REAL    NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_song_raw_revid  ON song_raw(revid);
+CREATE INDEX IF NOT EXISTS idx_song_raw_pageid ON song_raw(pageid);
+
+-- 抓取/解析/入库事件流水。失败与「上游退化」都落这里，
+-- 供 /歌词 失败 与 WebUI 读回——以前这些只在内存里，重启即丢。
+CREATE TABLE IF NOT EXISTS fetch_log (
+    id        INTEGER PRIMARY KEY AUTOINCREMENT,
+    kind      TEXT NOT NULL,
+    title     TEXT NOT NULL DEFAULT '',
+    safe_name TEXT NOT NULL DEFAULT '',
+    detail    TEXT NOT NULL DEFAULT '',
+    attempt   INTEGER NOT NULL DEFAULT 0,
+    ts        REAL    NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_fetch_log_ts      ON fetch_log(ts);
+CREATE INDEX IF NOT EXISTS idx_fetch_log_kind_ts ON fetch_log(kind, ts);
+
+-- 负缓存：某个 revid 已确认「不是歌曲页/是重定向/页面已消失」。
+-- revid 一变立即失效——页面被补上歌词就是一次编辑，不会把「以后会变成歌曲页」
+-- 的页面永久拉黑。until_ts 只给解析器升级留后路。
+CREATE TABLE IF NOT EXISTS page_skip (
+    safe_name  TEXT PRIMARY KEY,
+    title      TEXT NOT NULL,
+    reason     TEXT NOT NULL,
+    revid      INTEGER NOT NULL DEFAULT 0,
+    hits       INTEGER NOT NULL DEFAULT 1,
+    updated_at REAL    NOT NULL DEFAULT 0,
+    until_ts   REAL    NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_page_skip_until ON page_skip(until_ts);
 """
 
 _DDL_SEED_ROLES = (

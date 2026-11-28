@@ -17,6 +17,7 @@ import logging
 import re
 import sqlite3
 import time
+import zlib
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Dict, Iterable, Iterator, List, Optional
@@ -275,17 +276,77 @@ class SongStore:
         if not safe:
             return False
         if conn is not None:
-            result = self._write_song(conn, record, name, safe)
+            result, _ = self._write_song(conn, record, name, safe)
             conn.commit()
             return result
         with self._session() as own:
-            return self._write_song(own, record, name, safe)
+            result, _ = self._write_song(own, record, name, safe)
+            return result
 
-    @staticmethod
+    def upsert_guarded(
+        self,
+        record: Dict[str, Any],
+        conn: Optional[sqlite3.Connection] = None,
+        raw: Optional[Dict[str, Any]] = None,
+        safe_name: Optional[str] = None,
+    ) -> tuple[bool, List[str]]:
+        """自动同步专用：字段级退化保护 + 原文存档（与写入同一事务）。
+
+        与 :meth:`upsert` 的唯一区别是**不允许把已有值改成更差的值**：上游把
+        歌词删空、把模板打回骨架、把署名清掉时，保留旧值并返回退化字段名，
+        由调用方记 ``fetch_log(kind='degraded')``。数据只会变好。
+
+        ``safe_name`` 用于「探测标题已被清洗过」的场景：传已有记录的键，
+        避免用标题重算键导致重复插入。
+        """
+        name = str(record.get("name") or "").strip()
+        if not name:
+            return False, []
+        safe = safe_name or safe_song_name(name)
+        if not safe:
+            return False, []
+        if conn is not None:
+            created, notes = self._write_song(conn, record, name, safe, guard=True)
+            if raw is not None:
+                self._archive_raw(conn, safe, {**raw, "state": "degraded" if notes else "ok"})
+            conn.commit()
+            return created, notes
+        with self._session() as own:
+            created, notes = self._write_song(own, record, name, safe, guard=True)
+            if raw is not None:
+                self._archive_raw(own, safe, {**raw, "state": "degraded" if notes else "ok"})
+            return created, notes
+
+    #: 退化判定阈值。写死不进配置：这些值只该由代码逻辑决定，
+    #: 让用户调它们只会把「数据被改坏」变成一个配置问题。
+    GUARD_LYRICS_MIN_OLD = 200
+    GUARD_LYRICS_RATIO = 0.6
+    GUARD_INTRO_MIN_OLD = 40
+    GUARD_CREDITS_MIN_OLD = 3
+
+    @classmethod
+    def lyrics_degraded(cls, old_text: str, new_text: str) -> bool:
+        """新歌词是否明显比旧的差（空、或不足旧的 60%）。
+
+        旧值短于 200 字时不设保护——短页面的正常改写（补一句、删一句）
+        不该被拦；而「模板被打回骨架」时正文只剩一两行，一定命中。
+        """
+        old_len = len((old_text or "").strip())
+        if old_len < cls.GUARD_LYRICS_MIN_OLD:
+            return False
+        new_len = len((new_text or "").strip())
+        return new_len == 0 or new_len < old_len * cls.GUARD_LYRICS_RATIO
+
+    @classmethod
     def _write_song(
-        conn: sqlite3.Connection, record: Dict[str, Any], name: str, safe: str
-    ) -> bool:
-        """把一条记录落到规范化表，返回 True 表示新增。"""
+        cls,
+        conn: sqlite3.Connection,
+        record: Dict[str, Any],
+        name: str,
+        safe: str,
+        guard: bool = False,
+    ) -> tuple[bool, List[str]]:
+        """把一条记录落到规范化表，返回 (是否新增, 退化字段名列表)。"""
         now = time.time()
         year = _coerce_year(record.get("year"))
         introduction = str(record.get("introduction") or "")
@@ -296,10 +357,13 @@ class SongStore:
         bili_bvid = str(record.get("bilibili_bvid") or "").strip()
 
         row = conn.execute(
-            "SELECT id, name, introduction, year, bilibili_aid, bilibili_bvid "
+            "SELECT id, name, introduction, year, bilibili_aid, bilibili_bvid, fetched_at "
             "FROM song WHERE safe_name = ?",
             (safe,),
         ).fetchone()
+        notes: List[str] = []
+        skip_lyrics = skip_credits = skip_singers = skip_tags = False
+        fetched_at = now
         if row is None:
             cur = conn.execute(
                 "INSERT INTO song (name, safe_name, year, introduction, bilibili_aid, "
@@ -312,6 +376,56 @@ class SongStore:
         else:
             song_id = int(row["id"])
             created = False
+            old_intro = str(row["introduction"] or "")
+            if guard:
+                old_lyrics_row = conn.execute(
+                    "SELECT plain_text FROM lyrics WHERE song_id = ? "
+                    "AND language = 'zh' AND is_translated = 0",
+                    (song_id,),
+                ).fetchone()
+                old_lyrics = str(old_lyrics_row["plain_text"] or "") if old_lyrics_row else ""
+                if cls.lyrics_degraded(old_lyrics, lyrics):
+                    notes.append("lyrics")
+                    lyrics = ""
+                    skip_lyrics = True
+                if (
+                    len(old_intro.strip()) >= cls.GUARD_INTRO_MIN_OLD
+                    and not introduction.strip()
+                ):
+                    notes.append("introduction")
+                    introduction = old_intro
+                old_credits = int(
+                    conn.execute(
+                        "SELECT COUNT(*) FROM song_credit WHERE song_id = ?", (song_id,)
+                    ).fetchone()[0]
+                )
+                if old_credits >= cls.GUARD_CREDITS_MIN_OLD and not any(
+                    str(v or "").strip() for v in credits.values()
+                ):
+                    notes.append("credits")
+                    skip_credits = True
+                old_singers = int(
+                    conn.execute(
+                        "SELECT COUNT(*) FROM song_singer WHERE song_id = ?", (song_id,)
+                    ).fetchone()[0]
+                )
+                if old_singers and not str(record.get("singers") or "").strip():
+                    notes.append("singers")
+                    skip_singers = True
+                old_tags = int(
+                    conn.execute(
+                        "SELECT COUNT(*) FROM song_tag st JOIN tag t ON t.id = st.tag_id "
+                        "WHERE st.song_id = ? AND t.kind = ?",
+                        (song_id, TAG_KIND_CATEGORY),
+                    ).fetchone()[0]
+                )
+                if old_tags and not categories:
+                    notes.append("categories")
+                    skip_tags = True
+                if notes:
+                    # 有退化发生时不动 fetched_at：它的语义是「最后一次成功抓取」，
+                    # 否则下一轮会因 revid 相同而被当成已同步，退化页面永久留库。
+                    fetched_at = float(row["fetched_at"] or 0)
             record_revision(conn, song_id, "name", row["name"], name, now)
             record_revision(conn, song_id, "year", row["year"], year, now)
             record_revision(conn, song_id, "introduction", row["introduction"], introduction, now)
@@ -324,16 +438,20 @@ class SongStore:
                 "UPDATE song SET name = ?, year = ?, introduction = ?, "
                 "bilibili_aid = ?, bilibili_bvid = ?, fetched_at = ?, "
                 "updated_at = ? WHERE id = ?",
-                (name, year, introduction, keep_aid, keep_bvid, now, now, song_id),
+                (name, year, introduction, keep_aid, keep_bvid, fetched_at, now, song_id),
             )
 
-        write_credits(conn, song_id, credits, now)
-        write_singers(conn, song_id, record.get("singers"), now)
+        if not skip_credits:
+            write_credits(conn, song_id, credits, now)
+        if not skip_singers:
+            write_singers(conn, song_id, record.get("singers"), now)
         # 歌词改动的可追溯性由 lyrics.updated_at 承载，不进 song_revision：
         # 正文字段体积大，逐版存快照会让库迅速膨胀。
-        write_lyrics(conn, song_id, lyrics, now, source="vcpedia")
-        write_tags(conn, song_id, TAG_KIND_CATEGORY, categories, now)
-        return created
+        if not skip_lyrics:
+            write_lyrics(conn, song_id, lyrics, now, source="vcpedia")
+        if not skip_tags:
+            write_tags(conn, song_id, TAG_KIND_CATEGORY, categories, now)
+        return created, notes
 
     #: 字段级补全可直接判空的标量列（v2.18.0）。
     _SCALAR_FILL_FIELDS = ("year", "introduction", "bilibili_aid", "bilibili_bvid")
@@ -497,6 +615,211 @@ class SongStore:
                 "UPDATE song SET lyrics_checked_at = ? WHERE safe_name = ?", keys
             )
             return int(cur.rowcount)
+
+    # ── 抓取链路：原文存档 / 事件流水 / 负缓存（v2.24.0） ─────────
+
+    @staticmethod
+    def _archive_raw(
+        conn: sqlite3.Connection, safe: str, raw: Dict[str, Any]
+    ) -> None:
+        """写最新一版原文（zlib 压缩）。``wikitext`` 为空时保留上一版正文。"""
+        now = time.time()
+        text = str(raw.get("wikitext") or "")
+        blob = zlib.compress(text.encode("utf-8"), 6) if text else None
+        conn.execute(
+            "INSERT INTO song_raw (safe_name, title, pageid, revid, api_sha1, size, "
+            "wikitext, state, fetched_at, updated_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
+            "ON CONFLICT(safe_name) DO UPDATE SET "
+            "title = excluded.title, pageid = excluded.pageid, revid = excluded.revid, "
+            "api_sha1 = excluded.api_sha1, size = excluded.size, "
+            "wikitext = COALESCE(excluded.wikitext, song_raw.wikitext), "
+            "state = excluded.state, fetched_at = excluded.fetched_at, "
+            "updated_at = excluded.updated_at",
+            (
+                safe,
+                str(raw.get("title") or ""),
+                raw.get("pageid") or None,
+                int(raw.get("revid") or 0),
+                str(raw.get("sha1") or ""),
+                int(raw.get("size") or 0),
+                blob,
+                str(raw.get("state") or "ok"),
+                now,
+                now,
+            ),
+        )
+
+    def archive_raw(self, safe: str, raw: Dict[str, Any]) -> None:
+        """单条原文存档（自开连接，供 /歌词 重抓 之类单点调用）。"""
+        if not safe:
+            return
+        with self._session() as conn:
+            self._archive_raw(conn, safe, raw)
+
+    def raw_state(self, safe_names: Iterable[str]) -> Dict[str, int]:
+        """批量取已存档记录的 revid（未存档的不出现在结果里）。"""
+        keys = [k for k in safe_names if k]
+        result: Dict[str, int] = {}
+        if not keys:
+            return result
+        with self._session() as conn:
+            for i in range(0, len(keys), 500):
+                chunk = keys[i:i + 500]
+                placeholders = ",".join("?" * len(chunk))
+                rows = conn.execute(
+                    f"SELECT safe_name, revid FROM song_raw WHERE safe_name IN ({placeholders})",
+                    chunk,
+                ).fetchall()
+                for row in rows:
+                    result[str(row["safe_name"])] = int(row["revid"] or 0)
+        return result
+
+    def probe_targets(self) -> List[tuple[str, str, int]]:
+        """探测目标：(词条标题, 库内归一化键, 已知 revid)。
+
+        标题优先取 ``song_raw.title``（上游原名），没有存档时退回 ``song.name``。
+        返回库内键是为了让写回**用已有键**，避免「标题被清洗过 → 重算键 →
+        插出第二条记录」。
+        """
+        with self._session() as conn:
+            rows = conn.execute(
+                "SELECT s.safe_name AS safe_name, "
+                "COALESCE(NULLIF(r.title, ''), s.name) AS title, "
+                "COALESCE(r.revid, 0) AS revid "
+                "FROM song s LEFT JOIN song_raw r ON r.safe_name = s.safe_name "
+                "WHERE s.deleted_at IS NULL ORDER BY s.id"
+            ).fetchall()
+        return [
+            (str(r["title"] or ""), str(r["safe_name"] or ""), int(r["revid"] or 0))
+            for r in rows
+            if str(r["title"] or "").strip()
+        ]
+
+    def raw_stats(self) -> Dict[str, int]:
+        """存档覆盖情况：总数 / 已存档 / 上游退化。"""
+        with self._session() as conn:
+            total = int(
+                conn.execute("SELECT COUNT(*) FROM song WHERE deleted_at IS NULL").fetchone()[0]
+            )
+            archived = int(
+                conn.execute(
+                    "SELECT COUNT(*) FROM song_raw WHERE wikitext IS NOT NULL"
+                ).fetchone()[0]
+            )
+            degraded = int(
+                conn.execute(
+                    "SELECT COUNT(*) FROM song_raw WHERE state = 'degraded'"
+                ).fetchone()[0]
+            )
+        return {"total": total, "archived": archived, "degraded": degraded}
+
+    # ── 事件流水 ────────────────────────────────────────────────
+
+    def log_event(
+        self,
+        kind: str,
+        title: str = "",
+        detail: str = "",
+        safe_name: str = "",
+        attempt: int = 0,
+    ) -> None:
+        """记一条抓取事件。失败与上游退化都落库，供 /歌词 失败 读回。"""
+        with self._session() as conn:
+            conn.execute(
+                "INSERT INTO fetch_log (kind, title, safe_name, detail, attempt, ts) "
+                "VALUES (?, ?, ?, ?, ?, ?)",
+                (
+                    str(kind or "other"),
+                    str(title or ""),
+                    str(safe_name or ""),
+                    str(detail or "")[:500],
+                    int(attempt or 0),
+                    time.time(),
+                ),
+            )
+
+    def recent_events(self, limit: int = 10) -> List[Dict[str, Any]]:
+        """最近的事件（新的在前）。"""
+        count = max(1, min(int(limit or 10), 100))
+        with self._session() as conn:
+            rows = conn.execute(
+                "SELECT kind, title, safe_name, detail, attempt, ts FROM fetch_log "
+                "ORDER BY id DESC LIMIT ?",
+                (count,),
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    def event_counts(self, since: float = 0.0) -> Dict[str, int]:
+        """按 kind 统计事件数。"""
+        with self._session() as conn:
+            rows = conn.execute(
+                "SELECT kind, COUNT(*) AS n FROM fetch_log WHERE ts >= ? GROUP BY kind",
+                (float(since or 0.0),),
+            ).fetchall()
+        return {str(r["kind"]): int(r["n"]) for r in rows}
+
+    def prune_logs(self, days: int = 90) -> int:
+        """清理过期事件与失效负缓存，返回删除的事件行数。"""
+        cutoff = time.time() - max(1, int(days)) * 86400
+        with self._session() as conn:
+            cur = conn.execute("DELETE FROM fetch_log WHERE ts < ?", (cutoff,))
+            conn.execute("DELETE FROM page_skip WHERE until_ts > 0 AND until_ts < ?", (time.time(),))
+            return int(cur.rowcount or 0)
+
+    # ── 负缓存（非歌曲页 / 重定向 / 页面消失） ──────────────────
+
+    def skip_put(
+        self,
+        safe_name: str,
+        title: str,
+        reason: str,
+        revid: int = 0,
+        ttl_days: int = 30,
+    ) -> None:
+        """登记「这个 revid 不用再抓」。revid 一变即自动失效。"""
+        if not safe_name:
+            return
+        now = time.time()
+        with self._session() as conn:
+            conn.execute(
+                "INSERT INTO page_skip (safe_name, title, reason, revid, hits, updated_at, until_ts) "
+                "VALUES (?, ?, ?, ?, 1, ?, ?) "
+                "ON CONFLICT(safe_name) DO UPDATE SET title = excluded.title, "
+                "reason = excluded.reason, revid = excluded.revid, "
+                "hits = 1, updated_at = excluded.updated_at, "
+                "until_ts = excluded.until_ts",
+                (
+                    str(safe_name),
+                    str(title or ""),
+                    str(reason or "notsong"),
+                    int(revid or 0),
+                    now,
+                    now + max(1, int(ttl_days)) * 86400,
+                ),
+            )
+
+    def skip_get(self, safe_name: str, revid: int) -> bool:
+        """判断该键在该 revid 上是否可跳过（命中时 hits 自增）。"""
+        if not safe_name:
+            return False
+        now = time.time()
+        with self._session() as conn:
+            row = conn.execute(
+                "SELECT revid, until_ts FROM page_skip WHERE safe_name = ?", (str(safe_name),)
+            ).fetchone()
+            if row is None:
+                return False
+            if int(row["revid"] or 0) != int(revid or 0):
+                return False
+            until = float(row["until_ts"] or 0)
+            if until and until < now:
+                return False
+            conn.execute(
+                "UPDATE page_skip SET hits = hits + 1, updated_at = ? WHERE safe_name = ?",
+                (now, str(safe_name)),
+            )
+        return True
 
     # ── 查询 ────────────────────────────────────────────────────
 

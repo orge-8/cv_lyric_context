@@ -5,6 +5,13 @@ data/
 /config.toml
 config_back/
 /source_dump.txt
+.venv/
+
+# v2.24.0：抓取链路会写原文存档与事件表，运行库与 cookie 一律不入库
+*.db
+*.db-journal
+*.log
+anubis_cookies.txt
 
 # 用户数据现在落在插件数据目录（ctx.paths.data_dir），不再写进源码目录。
 # 下面两行保留给 2.8.2 及以前的旧位置，防止回滚到老版本时误提交：

@@ -1,7 +1,14 @@
-"""VCPedia 抓取客户端：Anubis PoW 解题 + MediaWiki API 取 wikitext。
+"""VCPedia 抓取客户端：MediaWiki API 取 wikitext / 批量页面元信息。
 
-VCPedia（https://vcpedia.cn）是 MediaWiki 站点，全站启用 Anubis 1.27 反爬，
-明文请求（含 api.php）一律返回 403 挑战页。取数流程：
+VCPedia（https://vcpedia.cn）是 MediaWiki 站点，前段挂有 Anubis 反爬。
+
+**当前站点状态（2026-11-28 实测）**：拦截策略是「UA 黑名单式」——只拦
+`python-requests/*` 这类库默认 UA，自报身份的 bot UA 与浏览器 UA 均可直接
+访问 api.php（两次请求均 200 + batchcomplete，未下发挑战页）。因此默认
+`anubis_mode="auto"`：**不预先解题**，正常发请求；只有真的收到挑战页时才按
+下面的流程解一次，然后复用 cookie（有效期约一周）。
+
+Anubis 挑战流程（仅在被动触发时走）：
 
 1. GET / （跟随重定向）→ 403 返回含 <script id="anubis_challenge"> 的 JSON；
 2. 解析 randomData / difficulty，暴力搜索 nonce 使
@@ -19,24 +26,34 @@ VCPedia（https://vcpedia.cn）是 MediaWiki 站点，全站启用 Anubis 1.27 �
 
 from __future__ import annotations
 
+import email.utils
+import gzip
 import hashlib
 import http.cookiejar
 import json
 import logging
+import random
 import re
 import ssl
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable, Dict, Iterable, List, Optional
+from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 
-USER_AGENT = (
+# 自报身份：含项目地址，便于站点管理员定位流量来源（MediaWiki bot 惯例）。
+BOT_USER_AGENT = (
+    "cv_lyric_context/2.24 (+https://github.com/orge-8/cv_lyric_context)"
+)
+BROWSER_USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
     "AppleWebKit/537.36 (KHTML, like Gecko) "
     "Chrome/122.0 Safari/537.36"
 )
+# 兼容旧引用：默认即自报身份。
+USER_AGENT = BOT_USER_AGENT
 
 _CHALLENGE_SCRIPT_ID = "anubis_challenge"
 _PASS_CHALLENGE_PATH = "/.within.website/x/cmd/anubis/api/pass-challenge"
@@ -59,6 +76,102 @@ class AnubisError(VCPediaError):
     """Anubis 挑战未通过。"""
 
 
+class VCPediaRateLimited(VCPediaError):
+    """站点限流（HTTP 429/503 或 API error=ratelimited/maxlag）。
+
+    带上 ``retry_after`` 供上层整体退避，**不要**在本层继续重试——
+    拆批重试只会把一次限流放大成多次。
+    """
+
+    def __init__(self, message: str, retry_after: float = 0.0) -> None:
+        super().__init__(message)
+        self.retry_after = max(0.0, float(retry_after or 0.0))
+
+
+class VCPediaPermanentError(VCPediaError):
+    """永久错误（404/410、标题非法、页面不存在），重试无意义。"""
+
+
+class VCPediaAPIError(VCPediaError):
+    """API 返回了 error 字段，且不属于限流/永久错误。"""
+
+
+# 可重试的 HTTP 状态码；429 单独按限流处理，但同样丢连接重试。
+_RETRY_STATUS = frozenset({429, 500, 502, 503, 504})
+# 单次退避上限：超过就上交（让调度器整体退避，而不是在请求层空转）。
+_MAX_BACKOFF_WAIT = 90.0
+# MediaWiki 非 bot 账号 titles= 的上限。
+_PROBE_CHUNK = 50
+# 正文批次：单页 10~40KB，20 页约 0.2~0.8MB（gzip 后），兼顾超时与体积。
+_CONTENT_CHUNK = 20
+# 单页正文硬上限：防「把整个模板页抓回来」把一批响应拖到几十 MB。
+_MAX_CONTENT_BYTES = 512 * 1024
+
+
+def _coerce_choice(value: Any, allowed: Tuple[str, ...], default: str) -> str:
+    """把配置值收敛到允许集合内，非法值回退默认。"""
+    text = str(value or "").strip().lower()
+    return text if text in allowed else default
+
+
+@dataclass(frozen=True)
+class PageMeta:
+    """批量探测拿到的一页元信息（不含正文）。"""
+
+    title: str
+    pageid: int = 0
+    revid: int = 0
+    timestamp: str = ""
+    size: int = 0
+    sha1: str = ""
+    redirect: bool = False
+    missing: bool = False
+    missingreason: str = ""
+
+
+@dataclass(frozen=True)
+class PageContent:
+    """批量取正文拿到的一页内容。"""
+
+    title: str
+    pageid: int = 0
+    revid: int = 0
+    sha1: str = ""
+    size: int = 0
+    wikitext: str = ""
+    redirect: bool = False
+    missing: bool = False
+    oversize: bool = False
+
+
+def parse_retry_after(headers: Optional[Dict[str, str]], default: float = 5.0) -> float:
+    """解析 Retry-After，支持纯秒数与 HTTP-date 两种格式。
+
+    缺失或无法解析时返回 ``default``；结果夹到 ``_MAX_BACKOFF_WAIT``
+    以上时由调用方决定是否上交（这里只负责解析）。
+    """
+    raw = ""
+    if headers:
+        for key, value in headers.items():
+            if key.lower() == "retry-after":
+                raw = str(value or "").strip()
+                break
+    if not raw:
+        return float(default)
+    try:
+        return max(0.0, float(raw))
+    except ValueError:
+        pass
+    try:
+        parsed = email.utils.parsedate_to_datetime(raw)
+    except (TypeError, ValueError):
+        return float(default)
+    if parsed is None:
+        return float(default)
+    delta = parsed.timestamp() - time.time()
+    return max(0.0, delta)
+
+
 def _solve_pow(random_data: str, difficulty: int, max_tries: int = _POW_MAX_TRIES) -> tuple[int, str]:
     """找 nonce 使 sha256(randomData + nonce) 的 hex 前 difficulty 位为 0。
 
@@ -78,9 +191,21 @@ def _solve_pow(random_data: str, difficulty: int, max_tries: int = _POW_MAX_TRIE
 
 
 class VCPediaClient:
-    """带 Anubis 认证的 VCPedia API 客户端。
+    """MediaWiki API 客户端（Anubis 仅在被动收到挑战时才解）。
 
     线程不安全：同步过程请单线程使用。cookie 落盘复用，失效时自动重解。
+
+    ``user_agent_mode``：
+
+    - ``"auto"``（默认）：先用自报身份的 bot UA；若连续被 403 拦截，自动降级
+      到浏览器 UA 并记一次 warning（只在本次进程内生效，不改配置）。
+    - ``"bot"`` / ``"browser"``：强制使用其一，不做自适应。
+
+    ``anubis_mode``：
+
+    - ``"auto"``（默认）：不预解，直接发请求；遇挑战页才解一次。
+    - ``"active"``：请求前先探测首页并预解（旧行为，站点确认收紧时可用）。
+    - ``"passive"``：永不解题，收到挑战页只报错（用于确认站点已无挑战时）。
     """
 
     def __init__(
@@ -92,6 +217,8 @@ class VCPediaClient:
         max_retries: int = 3,
         logger: Optional[logging.Logger] = None,
         ca_bundle: str = "",
+        user_agent_mode: str = "auto",
+        anubis_mode: str = "auto",
     ) -> None:
         self.base_url = base_url.rstrip("/")
         self.timeout = timeout
@@ -105,6 +232,17 @@ class VCPediaClient:
         # 站点偶发返回 403/连接超时（反爬限流或网络抖动），失败若干次后重试
         self.max_retries = max(1, int(max_retries))
         self.logger = logger or _DEFAULT_LOGGER
+        self.user_agent_mode = _coerce_choice(
+            user_agent_mode, ("auto", "bot", "browser"), "auto"
+        )
+        self.anubis_mode = _coerce_choice(
+            anubis_mode, ("auto", "active", "passive"), "auto"
+        )
+        self.user_agent = (
+            BROWSER_USER_AGENT if self.user_agent_mode == "browser" else BOT_USER_AGENT
+        )
+        # 本轮实际发出的 HTTP 请求数，供调度器做单日预算核算。
+        self.requests_sent = 0
         self.cookie_file = Path(cookie_file) if cookie_file else None
         self._jar = http.cookiejar.LWPCookieJar()
         self._load_cookies()
@@ -114,6 +252,8 @@ class VCPediaClient:
         )
         self._last_request_at = 0.0
         self._auth_checked = False
+        # auto 模式下 UA 降级只做一次，避免每轮请求都来回切换。
+        self._ua_downgraded = False
 
     def _build_ssl_context(self) -> ssl.SSLContext:
         """构造 SSL 上下文：证书链校验恒开启。
@@ -178,39 +318,77 @@ class VCPediaClient:
     # ── HTTP 基础 ───────────────────────────────────────────────
 
     def _throttle(self) -> None:
-        """按 interval 限速，避免打爆站点。"""
+        """按 interval 限速，避免打爆站点。
+
+        抖动只向上（1.0~1.4 倍），保证实际间隔永不短于配置值；
+        固定间隔会让多实例部署在整点形成请求尖峰。
+        """
         elapsed = time.time() - self._last_request_at
-        if elapsed < self.interval:
-            time.sleep(self.interval - elapsed)
+        gap = self.interval * random.uniform(1.0, 1.4)
+        if elapsed < gap:
+            time.sleep(gap - elapsed)
         self._last_request_at = time.time()
 
     def _raw_get(
-        self, url: str, headers: Optional[Dict[str, str]] = None
-    ) -> tuple[int, str, str]:
-        """发起 GET，返回 (状态码, 响应体, 最终URL)。
+        self,
+        url: str,
+        headers: Optional[Dict[str, str]] = None,
+        data: Optional[Dict[str, Any]] = None,
+        timeout: Optional[float] = None,
+    ) -> Tuple[int, str, str, Dict[str, str]]:
+        """发起 GET/POST，返回 (状态码, 响应体, 最终URL, 响应头)。
+
+        ``data`` 非空即 POST（表单编码）。批量查询的 URL 可达 5~7KB，逼近
+        反向代理的默认 8190 字节上限，所以批量请求一律走 POST。
 
         最终 URL 必须是重定向后的地址：站点根路径会 301 到 /首页，
         而 Anubis 的 challenge 是在 /首页 下发的，pass-challenge 的 redir
         参数必须与它一致，否则校验不通过。
         """
         req_headers = {
-            "User-Agent": USER_AGENT,
+            "User-Agent": self.user_agent,
             "Accept": "text/html,application/json,*/*",
+            "Accept-Encoding": "gzip",
         }
         if headers:
             req_headers.update(headers)
+        payload = None
+        if data is not None:
+            payload = urllib.parse.urlencode(
+                {k: v for k, v in data.items() if v is not None}, doseq=True
+            ).encode("utf-8")
+            req_headers["Content-Type"] = "application/x-www-form-urlencoded"
         self._throttle()
-        request = urllib.request.Request(url, headers=req_headers)
+        self.requests_sent += 1
+        request = urllib.request.Request(url, data=payload, headers=req_headers)
         try:
-            with self._opener.open(request, timeout=self.timeout) as resp:
-                return resp.status, resp.read().decode("utf-8", "ignore"), resp.geturl()
+            with self._opener.open(request, timeout=timeout or self.timeout) as resp:
+                raw = resp.read()
+                if str(resp.headers.get("Content-Encoding") or "").lower() == "gzip":
+                    try:
+                        raw = gzip.decompress(raw)
+                    except (OSError, EOFError):
+                        pass
+                resp_headers = {k: v for k, v in resp.headers.items()}
+                return (
+                    resp.status,
+                    raw.decode("utf-8", "ignore"),
+                    resp.geturl(),
+                    resp_headers,
+                )
         except urllib.error.HTTPError as exc:
             body = ""
             try:
-                body = exc.read().decode("utf-8", "ignore")
+                raw = exc.read()
+                if str(exc.headers.get("Content-Encoding") or "").lower() == "gzip":
+                    try:
+                        raw = gzip.decompress(raw)
+                    except (OSError, EOFError):
+                        pass
+                body = raw.decode("utf-8", "ignore")
             except Exception:  # noqa: BLE001
                 pass
-            return exc.code, body, url
+            return exc.code, body, url, {k: v for k, v in (exc.headers or {}).items()}
 
     @staticmethod
     def _is_challenge_body(body: str) -> bool:
@@ -245,8 +423,12 @@ class VCPediaClient:
 
     def solve_challenge(self) -> bool:
         """走一遍 Anubis 挑战并取回 auth cookie，成功返回 True。"""
+        if self.anubis_mode == "passive":
+            raise AnubisError(
+                "站点下发了 Anubis 挑战，但 crawler.anubis_mode=passive 禁止自动解题"
+            )
         entry_url = f"{self.base_url}/"
-        status, body, challenge_url = self._raw_get(entry_url)
+        status, body, challenge_url, _ = self._raw_get(entry_url)
         if status != 403 or not self._is_challenge_body(body):
             self.logger.warning(
                 "VCPedia: 挑战入口返回 %s，未命中 Anubis 挑战（反爬可能已关闭）", status
@@ -271,7 +453,7 @@ class VCPediaClient:
             "elapsedTime": str(elapsed_ms),
         })
         pass_url = f"{self.base_url}{_PASS_CHALLENGE_PATH}?{query}"
-        status, body, _ = self._raw_get(pass_url, headers={"Referer": challenge_url})
+        status, body, _, _ = self._raw_get(pass_url, headers={"Referer": challenge_url})
         if status != 200:
             detail = ""
             m = re.search(r"(?is)<p[^>]*>(.*?)</p>", body)
@@ -287,6 +469,14 @@ class VCPediaClient:
         return True
 
     def _ensure_auth(self, force: bool = False) -> None:
+        """确保认证状态。
+
+        ``auto`` 模式**不预解**：直接发请求，真的撞上挑战页时才解一次
+        （省掉每次建连时的首页探测，也避免站点没开挑战时白算 PoW）。
+        ``active`` 保留旧行为：请求前先探测首页并预解。
+        """
+        if self.anubis_mode == "auto" and not force:
+            return
         if not force and self._auth_checked and self._has_auth_cookie():
             return
         if not force and self._has_auth_cookie():
@@ -294,19 +484,48 @@ class VCPediaClient:
             return
         self.solve_challenge()
 
+    def _backoff(self, attempt: int) -> float:
+        """指数退避 + 抖动：1.5s / 3s / 6s …（上限 30s）。"""
+        base = min(30.0, 1.5 * (2 ** (attempt - 1)))
+        return base * random.uniform(0.5, 1.5)
+
+    def _downgrade_user_agent(self) -> bool:
+        """auto 模式下把 bot UA 降级为浏览器 UA（只做一次）。"""
+        if self.user_agent_mode != "auto" or self._ua_downgraded:
+            return False
+        self._ua_downgraded = True
+        self.user_agent = BROWSER_USER_AGENT
+        self.logger.warning(
+            "VCPedia: 自报 UA 被拦截，本次进程内降级为浏览器 UA"
+            "（若要固定，把 crawler.user_agent_mode 设为 browser）"
+        )
+        return True
+
     # ── 对外请求 ────────────────────────────────────────────────
 
-    def get(self, url: str, retry_on_challenge: bool = True) -> str:
-        """带认证的 GET，返回响应体。
+    def request(
+        self,
+        url: str,
+        data: Optional[Dict[str, Any]] = None,
+        retry_on_challenge: bool = True,
+        timeout: Optional[float] = None,
+    ) -> str:
+        """发请求并返回响应体，按状态码分型处理。
 
-        被挑战拦截时重新解题；连接超时/5xx 等瞬时故障按退避重试。
-        站点在请求较密时会偶发丢包或重发挑战，重试是必要的。
+        分型规则（这是本模块的核心）：
+
+        - 200 → 直接返回
+        - 403 + 挑战页 → 解 PoW 后重试；``passive`` 模式直接报错
+        - 403 非挑战页 → auto 模式先降级 UA 再试一次，仍失败则报错
+        - 429/5xx → 读 ``Retry-After``，按指数退避重试；等待超过 90s 直接
+          抛 :class:`VCPediaRateLimited`，让上层整体退避而不是原地空转
+        - 404/410 → :class:`VCPediaPermanentError`，不重试
         """
         last_error: Optional[Exception] = None
         for attempt in range(1, self.max_retries + 1):
             try:
                 self._ensure_auth()
-                status, body, _ = self._raw_get(url)
+                status, body, _, headers = self._raw_get(url, data=data, timeout=timeout)
                 if status == 200:
                     return body
                 if status == 403 and self._is_challenge_body(body) and retry_on_challenge:
@@ -316,15 +535,48 @@ class VCPediaClient:
                     )
                     self._ensure_auth(force=True)
                     last_error = VCPediaError("HTTP 403 挑战未通过")
+                elif status == 403:
+                    if self._downgrade_user_agent():
+                        continue
+                    last_error = VCPediaError(
+                        "HTTP 403 拒绝访问（UA 未被接受，检查 crawler.user_agent_mode）"
+                    )
+                elif status in (404, 410):
+                    raise VCPediaPermanentError(f"请求失败: HTTP {status}（页面不存在）")
+                elif status in _RETRY_STATUS:
+                    wait = parse_retry_after(headers, self._backoff(attempt))
+                    self.logger.info(
+                        "VCPedia: HTTP %d（第 %d/%d 次），等待 %.1fs 后重试",
+                        status, attempt, self.max_retries, wait,
+                    )
+                    if wait > _MAX_BACKOFF_WAIT:
+                        raise VCPediaRateLimited(
+                            f"HTTP {status} 要求等待 {wait:.0f}s，超过本层上限", retry_after=wait
+                        )
+                    last_error = VCPediaError(f"请求失败: HTTP {status}")
+                    if attempt < self.max_retries:
+                        time.sleep(wait)
                     continue
-                last_error = VCPediaError(f"请求失败: HTTP {status}")
+                else:
+                    last_error = VCPediaError(f"请求失败: HTTP {status}")
+            except AnubisError as exc:
+                # 解题失败以前会直接穿出重试循环；现在按瞬时故障重试一次
+                last_error = exc
+                self.logger.info(
+                    "VCPedia: 解题失败（第 %d/%d 次）: %s", attempt, self.max_retries, exc
+                )
             except (urllib.error.URLError, TimeoutError, OSError) as exc:
                 last_error = exc
                 self.logger.info(
                     "VCPedia: 请求异常（第 %d/%d 次）: %s", attempt, self.max_retries, exc
                 )
             if attempt < self.max_retries:
-                time.sleep(min(2.0 * attempt, 10.0))
+                time.sleep(self._backoff(attempt))
+        raise VCPediaError(self._describe_failure(url, last_error))
+
+    def get(self, url: str, retry_on_challenge: bool = True) -> str:
+        """兼容旧调用的薄壳，见 :meth:`request`。"""
+        return self.request(url, retry_on_challenge=retry_on_challenge)
         raise VCPediaError(self._describe_failure(url, last_error))
 
     def _describe_failure(self, url: str, error: Optional[Exception]) -> str:
@@ -341,14 +593,53 @@ class VCPediaClient:
             text += "。DNS 解析失败，请检查网络环境能否访问该域名"
         return text
 
-    def get_json(self, params: Dict[str, Any]) -> Dict[str, Any]:
-        """调用 api.php 并返回已解析的 JSON。"""
-        query = urllib.parse.urlencode({k: v for k, v in params.items() if v is not None})
-        body = self.get(f"{self.base_url}/api.php?{query}")
+    #: API 层限流类错误码（站点开着 maxlag 或命中 rate limit 时返回）。
+    _RATE_LIMIT_CODES = frozenset({"maxlag", "ratelimited", "readonly"})
+    #: API 层永久错误码（标题/页面本身有问题，重试无意义）。
+    _PERMANENT_CODES = frozenset(
+        {"missingtitle", "invalidtitle", "nosuchpageid", "badvalue"}
+    )
+
+    def get_json(
+        self,
+        params: Dict[str, Any],
+        *,
+        post: bool = False,
+        timeout: Optional[float] = None,
+    ) -> Dict[str, Any]:
+        """调用 api.php 并返回已解析的 JSON。
+
+        ``post=True`` 时用 POST 表单（批量查询的 URL 会超长）。
+        **会检查响应里的 ``error`` 字段**——不检查的话，限流错误会被上层
+        读成"分类为空"，让一次失败伪装成"同步成功、新增 0 首"。
+        """
+        clean = {k: v for k, v in params.items() if v is not None}
+        api_url = f"{self.base_url}/api.php"
+        if post:
+            body = self.request(api_url, data=clean, timeout=timeout)
+        else:
+            body = self.request(
+                f"{api_url}?{urllib.parse.urlencode(clean)}", timeout=timeout
+            )
         try:
-            return json.loads(body)
+            data = json.loads(body)
         except json.JSONDecodeError as exc:
             raise VCPediaError(f"api.php 返回非 JSON 内容: {exc}") from exc
+        if not isinstance(data, dict):
+            raise VCPediaAPIError("api.php 返回的 JSON 不是对象")
+        err = data.get("error")
+        if isinstance(err, dict) and err.get("code"):
+            code = str(err["code"])
+            info = str(err.get("info") or "")
+            if code in self._RATE_LIMIT_CODES:
+                raise VCPediaRateLimited(f"API 限流 {code}: {info}", retry_after=5.0)
+            if code in self._PERMANENT_CODES:
+                raise VCPediaPermanentError(f"API 错误 {code}: {info}")
+            raise VCPediaAPIError(f"API 错误 {code}: {info}")
+        warnings = data.get("warnings")
+        if warnings:
+            self.logger.debug("VCPedia: API warnings=%s", warnings)
+        return data
 
     # ── 列表枚举 ────────────────────────────────────────────────
 
@@ -358,10 +649,15 @@ class VCPediaClient:
         subcats: bool = False,
         max_pages: int = 50,
         should_stop: Optional[Callable[[], bool]] = None,
+        report: Optional[Dict[str, Any]] = None,
     ) -> List[str]:
         """用 list=categorymembers 分页拉取分类成员标题。
 
         subcats=True 时枚举子分类（cmtype=subcat，返回 "Category:xxx" 形式标题）。
+
+        ``report`` 非空时，触达 ``max_pages`` 上限且仍有 ``cmcontinue`` 就记进
+        ``report["truncated"]`` 并告警。以前这里是静默截断，单分类超过
+        ``max_pages * 500`` 个标题时成员会凭空消失且日志无痕。
         """
         titles: List[str] = []
         seen: set[str] = set()
@@ -393,6 +689,13 @@ class VCPediaClient:
             cmcontinue = str((data.get("continue") or {}).get("cmcontinue") or "")
             if not cmcontinue:
                 break
+        if cmcontinue:
+            self.logger.warning(
+                "VCPedia: 分类 %s 达到单页上限 %d，仍有未取成员（cmcontinue 非空）",
+                category, max_pages,
+            )
+            if report is not None:
+                report.setdefault("truncated", []).append(category)
         return titles
 
     def fetch_category_tree(
@@ -400,6 +703,7 @@ class VCPediaClient:
         category: str,
         max_depth: int = 2,
         should_stop: Optional[Callable[[], bool]] = None,
+        report: Optional[Dict[str, Any]] = None,
     ) -> List[str]:
         """BFS 枚举分类及其子分类下的全部页面标题。
 
@@ -419,12 +723,16 @@ class VCPediaClient:
             if cat in seen_cats or depth > max_depth:
                 continue
             seen_cats.add(cat)
-            for title in self.fetch_category_members(cat, should_stop=should_stop):
+            for title in self.fetch_category_members(
+                cat, should_stop=should_stop, report=report
+            ):
                 if title not in seen_titles:
                     seen_titles.add(title)
                     titles.append(title)
             if depth < max_depth:
-                for sub in self.fetch_category_members(cat, subcats=True, should_stop=should_stop):
+                for sub in self.fetch_category_members(
+                    cat, subcats=True, should_stop=should_stop, report=report
+                ):
                     if sub not in seen_cats:
                         queue.append((sub, depth + 1))
         return titles
@@ -434,16 +742,266 @@ class VCPediaClient:
         categories: Iterable[str],
         max_depth: int = 2,
         should_stop: Optional[Callable[[], bool]] = None,
+        report: Optional[Dict[str, Any]] = None,
     ) -> List[str]:
         """汇总多个分类（含子分类树）的页面标题，去重保序。"""
         titles: List[str] = []
         seen: set[str] = set()
         for category in categories:
-            for title in self.fetch_category_tree(category, max_depth, should_stop):
+            for title in self.fetch_category_tree(
+                category, max_depth, should_stop, report=report
+            ):
                 if title not in seen:
                     seen.add(title)
                     titles.append(title)
         return titles
+
+    # ── 批量探测 / 批量取正文 ──────────────────────────────────
+
+    @staticmethod
+    def _chunks(items: List[str], size: int) -> List[List[str]]:
+        """按固定大小切块（size<=0 时整块返回）。"""
+        if size <= 0:
+            return [list(items)]
+        return [items[i:i + size] for i in range(0, len(items), size)]
+
+    @staticmethod
+    def _pages_list(data: Dict[str, Any]) -> List[Dict[str, Any]]:
+        """取 query.pages，兼容 formatversion=2（数组）与 1（字典）。"""
+        pages = (data.get("query") or {}).get("pages") or []
+        if isinstance(pages, dict):
+            return list(pages.values())
+        return list(pages)
+
+    @staticmethod
+    def _slot_text(revision: Dict[str, Any]) -> str:
+        """取修订的正文，兼容 formatversion=2（content）与 1（"*"）。"""
+        slot = (revision.get("slots") or {}).get("main") or {}
+        return str(slot.get("content") or slot.get("*") or "")
+
+    def _with_split(
+        self,
+        titles: List[str],
+        fetch_fn: Callable[[List[str]], Dict[str, Any]],
+        depth: int = 0,
+    ) -> Dict[str, Any]:
+        """整批失败时二分降级，最多 3 层（50→25→12→6）。
+
+        **限流与挑战不拆批**：拆批只会把一次 429 放大成四次，必须整体退出
+        交给上层退避。这正是不检查 API error 时"空分类"事故的根因。
+        """
+        if not titles:
+            return {}
+        try:
+            return fetch_fn(titles)
+        except (VCPediaRateLimited, AnubisError):
+            raise
+        except VCPediaError as exc:
+            # 永久错误（单个标题非法会让整批报错）也要拆，拆到单条才放弃
+            if len(titles) <= 1 or depth >= 3:
+                self.logger.warning(
+                    "VCPedia: 批量请求失败（%d 个标题，第 %d 层）: %s",
+                    len(titles), depth, exc,
+                )
+                return {}
+            mid = len(titles) // 2
+            self.logger.info(
+                "VCPedia: 批量失败，拆分重试（%d → %d + %d）",
+                len(titles), mid, len(titles) - mid,
+            )
+            merged = self._with_split(titles[:mid], fetch_fn, depth + 1)
+            merged.update(self._with_split(titles[mid:], fetch_fn, depth + 1))
+            return merged
+
+    def _fetch_meta_chunk(self, titles: List[str]) -> Dict[str, PageMeta]:
+        """一个探测批次：只取 revid/size/sha1/redirect，不取正文。"""
+        data = self.get_json(
+            {
+                "action": "query",
+                "format": "json",
+                "formatversion": "2",
+                "prop": "info|revisions",
+                "rvprop": "ids|timestamp|size|sha1",
+                "rvslots": "main",
+                "maxlag": "3",
+                "titles": "|".join(titles),
+            },
+            post=True,
+        )
+        by_title: Dict[str, PageMeta] = {}
+        for page in self._pages_list(data):
+            title = str(page.get("title") or "")
+            if not title:
+                continue
+            revision = (page.get("revisions") or [{}])[0] or {}
+            by_title[title] = PageMeta(
+                title=title,
+                pageid=int(page.get("pageid") or 0),
+                revid=int(revision.get("revid") or 0),
+                timestamp=str(revision.get("timestamp") or ""),
+                size=int(revision.get("size") or page.get("length") or 0),
+                sha1=str(revision.get("sha1") or ""),
+                redirect=bool(page.get("redirect")),
+                missing=bool(page.get("missing")),
+                missingreason=str(page.get("missingreason") or ""),
+            )
+        # 标题被规范化（下划线→空格、首字母大写、全半角）后要与入参对齐
+        normalized = {
+            str(item.get("from") or ""): str(item.get("to") or "")
+            for item in ((data.get("query") or {}).get("normalized") or [])
+        }
+        result: Dict[str, PageMeta] = {}
+        for title in titles:
+            mapped = by_title.get(title) or by_title.get(normalized.get(title, ""))
+            # 每个入参都必须有条目：调用方靠"键是否存在"判断是否探测过
+            result[title] = mapped or PageMeta(
+                title=title, missing=True, missingreason="unresolved"
+            )
+        return result
+
+    def fetch_page_meta(
+        self,
+        titles: Iterable[str],
+        should_stop: Optional[Callable[[], bool]] = None,
+    ) -> Dict[str, PageMeta]:
+        """批量探测页面元信息（50 个标题/请求，POST）。
+
+        返回以**入参标题**为键的字典，保证每个入参都有条目（缺失的页记
+        ``missing=True``）。探测请求很轻（响应只有几 KB），7753 首约 156 次。
+        """
+        clean: List[str] = []
+        seen: set[str] = set()
+        for raw in titles:
+            title = str(raw or "").strip()
+            if not title or "|" in title or title in seen:
+                continue
+            seen.add(title)
+            clean.append(title)
+        result: Dict[str, PageMeta] = {}
+        for chunk in self._chunks(clean, _PROBE_CHUNK):
+            if should_stop and should_stop():
+                break
+            try:
+                result.update(self._with_split(chunk, self._fetch_meta_chunk))
+            except AnubisError:
+                # POST 被挑战拦截时降级为 GET + 更小的块（URL 长度可控）
+                for smaller in self._chunks(chunk, 20):
+                    result.update(self._with_split(smaller, self._fetch_meta_chunk_get))
+        return result
+
+    def _fetch_meta_chunk_get(self, titles: List[str]) -> Dict[str, PageMeta]:
+        """``_fetch_meta_chunk`` 的 GET 版本（POST 被拦时的退路）。"""
+        data = self.get_json(
+            {
+                "action": "query",
+                "format": "json",
+                "formatversion": "2",
+                "prop": "info|revisions",
+                "rvprop": "ids|timestamp|size|sha1",
+                "rvslots": "main",
+                "titles": "|".join(titles),
+            }
+        )
+        by_title: Dict[str, PageMeta] = {}
+        for page in self._pages_list(data):
+            title = str(page.get("title") or "")
+            if not title:
+                continue
+            revision = (page.get("revisions") or [{}])[0] or {}
+            by_title[title] = PageMeta(
+                title=title,
+                pageid=int(page.get("pageid") or 0),
+                revid=int(revision.get("revid") or 0),
+                timestamp=str(revision.get("timestamp") or ""),
+                size=int(revision.get("size") or page.get("length") or 0),
+                sha1=str(revision.get("sha1") or ""),
+                redirect=bool(page.get("redirect")),
+                missing=bool(page.get("missing")),
+                missingreason=str(page.get("missingreason") or ""),
+            )
+        normalized = {
+            str(item.get("from") or ""): str(item.get("to") or "")
+            for item in ((data.get("query") or {}).get("normalized") or [])
+        }
+        result: Dict[str, PageMeta] = {}
+        for title in titles:
+            mapped = by_title.get(title) or by_title.get(normalized.get(title, ""))
+            result[title] = mapped or PageMeta(
+                title=title, missing=True, missingreason="unresolved"
+            )
+        return result
+
+    def _fetch_content_chunk(self, titles: List[str]) -> Dict[str, PageContent]:
+        """一个正文批次：连带 revid/sha1 一起取回，供变更判定与存档。"""
+        data = self.get_json(
+            {
+                "action": "query",
+                "format": "json",
+                "formatversion": "2",
+                "prop": "info|revisions",
+                "rvprop": "ids|timestamp|size|sha1|content",
+                "rvslots": "main",
+                "titles": "|".join(titles),
+            },
+            post=True,
+            # 20 页 × 数十 KB，慢出口上可能超过默认 20s
+            timeout=max(float(self.timeout or 20.0), 45.0),
+        )
+        by_title: Dict[str, PageContent] = {}
+        for page in self._pages_list(data):
+            title = str(page.get("title") or "")
+            if not title:
+                continue
+            revision = (page.get("revisions") or [{}])[0] or {}
+            text = self._slot_text(revision)
+            oversize = len(text.encode("utf-8")) > _MAX_CONTENT_BYTES
+            by_title[title] = PageContent(
+                title=title,
+                pageid=int(page.get("pageid") or 0),
+                revid=int(revision.get("revid") or 0),
+                sha1=str(revision.get("sha1") or ""),
+                size=int(revision.get("size") or len(text)),
+                wikitext="" if oversize else text,
+                redirect=bool(page.get("redirect")),
+                missing=bool(page.get("missing")),
+                oversize=oversize,
+            )
+        normalized = {
+            str(item.get("from") or ""): str(item.get("to") or "")
+            for item in ((data.get("query") or {}).get("normalized") or [])
+        }
+        result: Dict[str, PageContent] = {}
+        for title in titles:
+            mapped = by_title.get(title) or by_title.get(normalized.get(title, ""))
+            result[title] = mapped or PageContent(
+                title=title, missing=True
+            )
+        return result
+
+    def fetch_pages(
+        self,
+        titles: Iterable[str],
+        should_stop: Optional[Callable[[], bool]] = None,
+    ) -> Dict[str, PageContent]:
+        """批量取正文（20 个标题/请求）。
+
+        返回以**入参标题**为键的字典。只对 revid 变了的页面调用；单页超过
+        512KB 记 ``oversize=True`` 且正文留空（防止模板页把整批拖垮）。
+        """
+        clean: List[str] = []
+        seen: set[str] = set()
+        for raw in titles:
+            title = str(raw or "").strip()
+            if not title or "|" in title or title in seen:
+                continue
+            seen.add(title)
+            clean.append(title)
+        result: Dict[str, PageContent] = {}
+        for chunk in self._chunks(clean, _CONTENT_CHUNK):
+            if should_stop and should_stop():
+                break
+            result.update(self._with_split(chunk, self._fetch_content_chunk))
+        return result
 
     # ── 词条 ────────────────────────────────────────────────────
 
