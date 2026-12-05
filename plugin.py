@@ -1352,8 +1352,9 @@ class CrawlerSection(PluginConfigBase):
     user_agent_mode: str = Field(
         default="auto",
         description=(
-            "请求身份：auto = 先用自报身份，被 403 拦下时自动降级为浏览器 UA；"
-            "bot = 只用自报身份；browser = 只用浏览器 UA"
+            "请求身份：auto = 先用自报身份，被 403 拦下时自动降级为浏览器 UA，"
+            "再撞上人机验证页（418/567）时切回自报身份；bot = 只用自报身份；"
+            "browser = 只用浏览器 UA（VCPedia 会把它拦到人机验证页，不建议）"
         ),
     )
     anubis_mode: str = Field(

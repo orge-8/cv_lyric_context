@@ -2,11 +2,21 @@
 
 VCPedia（https://vcpedia.cn）是 MediaWiki 站点，前段挂有 Anubis 反爬。
 
-**当前站点状态（2026-11-28 实测）**：拦截策略是「UA 黑名单式」——只拦
-`python-requests/*` 这类库默认 UA，自报身份的 bot UA 与浏览器 UA 均可直接
-访问 api.php（两次请求均 200 + batchcomplete，未下发挑战页）。因此默认
-`anubis_mode="auto"`：**不预先解题**，正常发请求；只有真的收到挑战页时才按
-下面的流程解一次，然后复用 cookie（有效期约一周）。
+**当前站点状态（2026-12-05 实测，已推翻 11-28 的旧结论）**：拦的是「伪装
+浏览器的自动化客户端」，不是「自报身份的爬虫」。实测同一时刻、同一 URL：
+
+- 自报身份的 bot UA（含项目地址）→ **200**，GET / POST / 真实业务查询全通；
+- 浏览器 UA（`Mozilla/5.0 ... Chrome/122`）→ **418**，返回标题为
+  「正在验证…」的人机验证页（EdgeOne 前置 + Cloudflare Turnstile 资源），
+  自动化客户端没有 JS 环境，永远解不开；
+- `python-requests/*` 这类裸库 UA → **567**，另一张验证页。
+
+即：**伪装浏览器最危险，自报身份反而被放行**。这与「爬虫要伪装成浏览器」
+的直觉相反，也与此前 `_downgrade_user_agent` 的设计前提相反——因此 418/567
+不再触发降级，而是切回自报身份（见 :data:`_UA_REJECT_STATUS` 与
+:meth:`VCPediaClient._revert_user_agent`）。默认 ``anubis_mode="auto"``：
+**不预先解题**，正常发请求；只有真的收到挑战页时才按下面的流程解一次，
+然后复用 cookie（有效期约一周）。
 
 Anubis 挑战流程（仅在被动触发时走）：
 
@@ -54,6 +64,11 @@ BROWSER_USER_AGENT = (
 )
 # 兼容旧引用：默认即自报身份。
 USER_AGENT = BOT_USER_AGENT
+
+#: 站点对「伪装浏览器」的拒绝码。418 = EdgeOne/Cloudflare Turnstile 人机验证页
+#: （页面标题「正在验证…」），567 = 裸库 UA（python-requests 等）被拒。
+#: 两者都是**确定性的身份拒绝**，重试无意义，正确反应是切回自报身份 UA。
+_UA_REJECT_STATUS = frozenset({418, 567})
 
 _CHALLENGE_SCRIPT_ID = "anubis_challenge"
 _PASS_CHALLENGE_PATH = "/.within.website/x/cmd/anubis/api/pass-challenge"
@@ -254,6 +269,9 @@ class VCPediaClient:
         self._auth_checked = False
         # auto 模式下 UA 降级只做一次，避免每轮请求都来回切换。
         self._ua_downgraded = False
+        # 被 418/567 打回来时切回自报身份也只做一次，防止「403 降级 → 418 回滚」
+        # 在两套策略之间无限振荡。
+        self._ua_reverted = False
 
     def _build_ssl_context(self) -> ssl.SSLContext:
         """构造 SSL 上下文：证书链校验恒开启。
@@ -429,6 +447,16 @@ class VCPediaClient:
             )
         entry_url = f"{self.base_url}/"
         status, body, challenge_url, _ = self._raw_get(entry_url)
+        if status in _UA_REJECT_STATUS:
+            # 这不是「反爬已关闭」，是身份被拒：当前 UA 撞上了人机验证页。
+            # 以前这里统一报「未命中 Anubis 挑战（反爬可能已关闭）」，把一条
+            # 明确的 UA 事故说成了「站点没开反爬」，排查时极具误导性。
+            self.logger.warning(
+                "VCPedia: 挑战入口返回 %s（人机验证页），当前 UA 被站点拒绝；"
+                "本站要求自报身份，检查 crawler.user_agent_mode", status
+            )
+            self._auth_checked = True
+            return False
         if status != 403 or not self._is_challenge_body(body):
             self.logger.warning(
                 "VCPedia: 挑战入口返回 %s，未命中 Anubis 挑战（反爬可能已关闭）", status
@@ -501,6 +529,29 @@ class VCPediaClient:
         )
         return True
 
+    def _revert_user_agent(self) -> bool:
+        """被 418/567 拒时把 UA 切回自报身份（只做一次）。
+
+        站点当前策略是「自报身份的 bot UA 放行、伪装成浏览器的拒绝」（见模块
+        文档）。所以 403 触发的降级在 418 面前恰好是反向操作：越降越进不去，
+        而且 ``_ua_downgraded`` 一旦置位就不再降回去，UA 会永久停在浏览器上、
+        每次同步恒定撞人机验证页。这里负责把它拉回来，并置 ``_ua_reverted``
+        防止「403 降级 → 418 回滚」在两种策略之间振荡。
+
+        显式 ``user_agent_mode="browser"`` 不在此列：那是用户的明确选择，只
+        提示改配置，不静默改写。
+        """
+        if self.user_agent_mode != "auto" or self._ua_reverted:
+            return False
+        if self.user_agent != BROWSER_USER_AGENT:
+            return False
+        self._ua_reverted = True
+        self.user_agent = BOT_USER_AGENT
+        self.logger.warning(
+            "VCPedia: 站点拒绝浏览器 UA（返回人机验证页），已切回自报身份 UA 重试"
+        )
+        return True
+
     # ── 对外请求 ────────────────────────────────────────────────
 
     def request(
@@ -517,6 +568,9 @@ class VCPediaClient:
         - 200 → 直接返回
         - 403 + 挑战页 → 解 PoW 后重试；``passive`` 模式直接报错
         - 403 非挑战页 → auto 模式先降级 UA 再试一次，仍失败则报错
+        - 418/567 → 人机验证页（伪装浏览器的自动化客户端过不去）：auto 模式下
+          若已降级为浏览器 UA，切回自报身份重试一次；否则直接
+          :class:`VCPediaPermanentError`，附上「该改哪个配置」的提示
         - 429/5xx → 读 ``Retry-After``，按指数退避重试；等待超过 90s 直接
           抛 :class:`VCPediaRateLimited`，让上层整体退避而不是原地空转
         - 404/410 → :class:`VCPediaPermanentError`，不重试
@@ -540,6 +594,25 @@ class VCPediaClient:
                         continue
                     last_error = VCPediaError(
                         "HTTP 403 拒绝访问（UA 未被接受，检查 crawler.user_agent_mode）"
+                    )
+                elif status in _UA_REJECT_STATUS:
+                    # 人机验证页 / 裸库 UA 被拒：这是身份问题，拿同一个 UA 重试
+                    # 多少次都是同一张验证页。auto 模式下已被降级的浏览器 UA 在
+                    # 这里切回自报身份；切无可切就明确报错，不再空转重试。
+                    if self._revert_user_agent():
+                        continue
+                    if self.user_agent_mode == "browser":
+                        hint = (
+                            "当前 crawler.user_agent_mode=browser（伪装浏览器），"
+                            "本站会把它拦到人机验证页；改成 bot 或 auto 即可"
+                        )
+                    else:
+                        hint = (
+                            "自报身份 UA 也被拒，站点反爬策略可能又变了，"
+                            "请把这条日志反馈给插件作者"
+                        )
+                    raise VCPediaPermanentError(
+                        f"请求失败: HTTP {status}（人机验证页）。{hint}"
                     )
                 elif status in (404, 410):
                     raise VCPediaPermanentError(f"请求失败: HTTP {status}（页面不存在）")

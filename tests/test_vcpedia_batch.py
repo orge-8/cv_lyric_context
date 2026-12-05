@@ -19,11 +19,13 @@ import pytest
 
 import vcpedia_client as client_mod
 from vcpedia_client import (
+    BOT_USER_AGENT,
     BROWSER_USER_AGENT,
     AnubisError,
     PageContent,
     VCPediaAPIError,
     VCPediaClient,
+    VCPediaError,
     VCPediaPermanentError,
     VCPediaRateLimited,
     parse_retry_after,
@@ -250,6 +252,70 @@ def test_request_downgrades_ua_once_on_plain_403(monkeypatch):
     monkeypatch.setattr(client, "_raw_get", fake_raw)
     assert client.get("https://x/api.php") == "OK"
     assert client.user_agent == BROWSER_USER_AGENT
+
+
+def test_418_reverts_downgraded_ua_back_to_bot(monkeypatch):
+    """2026-12-05 真机事故：撞 418 时应切回自报身份，而不是拿浏览器 UA 空转。
+
+    站点策略是「自报身份的 bot UA 放行、伪装浏览器的拦到人机验证页」，
+    所以 403 触发的降级在 418 面前是反向的——越降越进不去。
+    """
+    client = _client()
+    _patch_auth(monkeypatch, client)
+    _no_sleep(monkeypatch)
+    # 模拟本轮已被 403 降级过
+    client.user_agent = BROWSER_USER_AGENT
+    client._ua_downgraded = True
+    seen: list = []
+
+    def fake_raw(url, headers=None, data=None, timeout=None):
+        seen.append(client.user_agent)
+        if len(seen) == 1:
+            return 418, '<html><title>正在验证…</title></html>', url, {}
+        return 200, "OK", url, {}
+
+    monkeypatch.setattr(client, "_raw_get", fake_raw)
+    assert client.get("https://x/api.php") == "OK"
+    assert seen == [BROWSER_USER_AGENT, BOT_USER_AGENT]
+    assert client.user_agent == BOT_USER_AGENT
+
+
+def test_418_in_explicit_browser_mode_raises_with_hint(monkeypatch):
+    """显式配 browser 时不静默改写用户选择，直接报错并指出该改哪个配置。"""
+    client = _client(user_agent_mode="browser")
+    _patch_auth(monkeypatch, client)
+    _no_sleep(monkeypatch)
+    calls = {"n": 0}
+
+    def fake_raw(url, headers=None, data=None, timeout=None):
+        calls["n"] += 1
+        return 418, '<html><title>正在验证…</title></html>', url, {}
+
+    monkeypatch.setattr(client, "_raw_get", fake_raw)
+    with pytest.raises(VCPediaPermanentError) as excinfo:
+        client.get("https://x/api.php")
+    assert "user_agent_mode" in str(excinfo.value)
+    assert calls["n"] == 1, "确定性的身份拒绝不该拿同一 UA 重试"
+
+
+def test_ua_does_not_oscillate_between_403_and_418(monkeypatch):
+    """403 降级 → 418 回滚之后，再遇 403 不能又降级（否则死循环）。"""
+    client = _client()
+    _patch_auth(monkeypatch, client)
+    _no_sleep(monkeypatch)
+    seq = [403, 418, 403]
+    seen: list = []
+
+    def fake_raw(url, headers=None, data=None, timeout=None):
+        i = len(seen)
+        seen.append(client.user_agent)
+        status = seq[i] if i < len(seq) else 200
+        return status, "<html>forbidden</html>", url, {}
+
+    monkeypatch.setattr(client, "_raw_get", fake_raw)
+    with pytest.raises(VCPediaError):
+        client.get("https://x/api.php")
+    assert seen == [BOT_USER_AGENT, BROWSER_USER_AGENT, BOT_USER_AGENT]
 
 
 # ── 二分降级 ────────────────────────────────────────────────────────
