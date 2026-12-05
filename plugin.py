@@ -1134,7 +1134,9 @@ def _build_asset_index(raw_extra_dbs: str, data_dir: str,
             ))
         else:
             logs.append((
-                "info", f"外部歌曲库 {extra_db.name}: {rows} 首歌没有可用歌词行，未并入"
+                "info",
+                f"外部歌曲库 {extra_db.name}: 本轮无新增歌词"
+                f"（库内共 {rows} 首，已在索引中）",
             ))
         extra_count += added
     if extra_count:
@@ -1761,7 +1763,8 @@ class CVLyricContextPlugin(VCPediaMixin, VCPediaWebUIMixin, MaiBotPlugin):
                 )
             else:
                 self.ctx.logger.info(
-                    "外部歌曲库 %s: %d 首歌没有可用歌词行，未并入", db_path.name, rows
+                    "外部歌曲库 %s: 本轮无新增歌词（库内共 %d 首，已在索引中）",
+                    db_path.name, rows,
                 )
             total += added
         return total
