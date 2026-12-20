@@ -631,7 +631,7 @@ def _add_subspans_into(index: _AssetIndex, key: str, name: str) -> None:
     if n <= 0 or len(key) < n:
         return
     # v2.21.0 全量构建期：事件流替代 dict 物化（峰值 500→~400MB，
-    # 见 subspan_events.py 与 docs/decisions-build-peak.md）。
+    # 见 subspan_events.py）。
     # 事件序 = 这里的插入序，上限「先到先得」语义由 finalize 保序分组保证。
     if index.subspan_events is not None:
         index.subspan_events.record(key, name)
@@ -985,7 +985,7 @@ def _resolve_asset(filename: str, data_dir: str) -> tuple[Optional[Path], Option
 def _trim_working_set() -> bool:
     """构建收尾：GC 回收临时对象，并尽量把已释放内存还给 OS（v2.20.0）。
 
-    动机（真机 4GB / 可用内存仅 213MB，见 docs/decisions-memory-optimization.md）：
+    动机（真机 4GB / 可用内存仅 213MB）：
     索引压实后旧 dict（峰值 ~400MB）虽已释放，CPython/Windows 并不立即把页
     归还系统——稳态 RSS 仍挂着 ~374MB，其中真实存活数据只有 ~61MB，其余是
     分配器保留的已释放页。SetProcessWorkingSetSize(-1,-1)（= EmptyWorkingSet）
@@ -1678,7 +1678,7 @@ class CVLyricContextPlugin(VCPediaMixin, VCPediaWebUIMixin, MaiBotPlugin):
                 return
             # 子串滑窗长度变了：片段索引的窗口数依赖 N，必须整库重建。
             # release_first：先释放旧索引再构建，避免新旧共存的峰值
-            # （4GB 真机可用内存只有几百 MB，见 docs/decisions-memory-optimization.md）
+            # （4GB 真机可用内存只有几百 MB）
             new_n = max(0, int(self.config.plugin.subspan_min_chars or 0))
             if self._subspan_n != new_n:
                 self.ctx.logger.info(

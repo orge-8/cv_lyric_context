@@ -17,3 +17,8 @@ anubis_cookies.txt
 # 下面两行保留给 2.8.2 及以前的旧位置，防止回滚到老版本时误提交：
 assets/lyrics_inbox/
 assets/user_songs.json
+
+# 开发过程文档只留本地，不推远端（2026-12-20 约定）
+docs/decisions-*
+docs/experiments-*
+docs/architecture-*

@@ -1071,7 +1071,7 @@ KPI 瓦片、SVG 覆盖率仪表、分栏检索阅读。
 - **主题跟随**：宿主注入 `--maibot-*` token 并切换 `html.dark`，页面桥接为
   本地 `--cvl-*` 变量（亮/暗两套兜底），暗色零 JS。
 
-**几个刻意的取舍**（详见 `docs/decisions-lyrics-webui.md`）：
+**几个刻意的取舍**：
 
 - **触发不另做鉴权**：`lyrics.start_sync` / `lyrics.start_refetch` 不看 `sync_admin_ids`，
   改由 dashboard 登录态把关；但**尊重** `plugin.enabled` 与 `crawler.allow_sync_command`
@@ -1085,7 +1085,7 @@ KPI 瓦片、SVG 覆盖率仪表、分栏检索阅读。
 - **条数参数在声明里是 string**：页面 JS 统一传字符串，与插件侧 `_webui_int` 的
   兜底口径一致，避开宿主 integer 严格校验（`type(value) is int`）的布尔/浮点坑。
 
-**历史优化轮**（声明式时代，细节见 `docs/decisions-lyrics-webui.md`）：
+**历史优化轮**（声明式时代）：
 
 - 2026-10-17：补 `poll_interval_seconds: 3`、输入框长 label 精简、配置页 19 个字段
   手工 label + 11 个 placeholder + 配套节收起策略。
