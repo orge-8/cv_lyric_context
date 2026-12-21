@@ -3,9 +3,11 @@
 从 VCPedia（https://vcpedia.cn）爬取中V歌曲词条，落到本地 SQLite，
 供 /歌词 系列命令、LLM 工具查询，并扩充 cv_lyric_context 的歌词识别库。
 
-站点前段挂有 Anubis。2026-11-28 实测：拦截策略是 UA 黑名单式，自报身份的
-bot UA 可直接访问 api.php；因此默认 ``anubis_mode="auto"``——不预解，只有真
-收到挑战页时才解一次（PoW 代码保留）。
+站点前段挂有 Anubis。2026-12-05 实测：自报身份的 bot UA 可直接访问 api.php，
+伪装浏览器的 UA 会被拦到人机验证页（418）。v2.24.0 起 ``anubis_mode`` 默认
+``"auto"``（不预解，只有真收到挑战页才解一次）；v2.24.4 起因 2026-12-13 站点
+发布「数据获取声明」、不支持未经授权的自动化访问，默认改为 ``"passive"``
+（永不解题，只报错；PoW 代码保留，需显式配置才会启用）。
 
 本模块被 cv_lyric_context 的 plugin.py 以多继承方式混入
 （class CVLyricContextPlugin(VCPediaMixin, MaiBotPlugin)）；
@@ -161,7 +163,7 @@ class VCPediaMixin:
             self.ctx.logger,
             enabled=True,
             interval_hours=float(
-                getattr(self.config.crawler, "probe_interval_hours", 24.0) or 24.0
+                getattr(self.config.crawler, "probe_interval_hours", 72.0) or 72.0
             ),
             on_next=self._record_next_probe,
         )
@@ -466,7 +468,7 @@ class VCPediaMixin:
                 logger=self.ctx.logger,
                 ca_bundle=str(crawler.ca_bundle or ""),
                 user_agent_mode=str(getattr(crawler, "user_agent_mode", "auto") or "auto"),
-                anubis_mode=str(getattr(crawler, "anubis_mode", "auto") or "auto"),
+                anubis_mode=str(getattr(crawler, "anubis_mode", "passive") or "passive"),
             )
         return self._client
 

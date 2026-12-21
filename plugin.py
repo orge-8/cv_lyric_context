@@ -1360,10 +1360,11 @@ class CrawlerSection(PluginConfigBase):
         ),
     )
     anubis_mode: str = Field(
-        default="auto",
+        default="passive",
         description=(
-            "反爬挑战处理：auto = 不预先解题，真的收到挑战页才解一次；"
-            "active = 每次建连先探测并预解；passive = 永不解题，只报错"
+            "反爬挑战处理：passive（默认，v2.24.4 起）= 永不解题，只报错；"
+            "auto = 收到挑战页才解一次；active = 每次建连先探测并预解。"
+            "2026-12-13 站点公告不支持未经授权自动化访问后默认不再自动解题"
         ),
     )
     archive_raw: bool = Field(
@@ -1387,8 +1388,8 @@ class CrawlerSection(PluginConfigBase):
         ),
     )
     probe_interval_hours: float = Field(
-        default=24.0, ge=1.0, le=168.0,
-        description="自动探测周期（小时），实际间隔会随机浮动 ±40 分钟以错峰",
+        default=72.0, ge=1.0, le=168.0,
+        description="自动探测周期（小时），实际间隔会随机浮动 ±40 分钟以错峰（默认 72 = 3 天）",
     )
     probe_daily_request_budget: int = Field(
         default=600, ge=0, le=100000,

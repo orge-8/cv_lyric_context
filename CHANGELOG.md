@@ -9,6 +9,37 @@
 
 ---
 
+## [2.24.4] - 2026-12-21
+
+### 默认值收紧：自动探测周期 24h → 72h、`anubis_mode` 默认 auto → passive
+
+**背景**：① VCPedia 2026-12-13 公告「数据获取声明」：不支持未经授权的自动化程序访问，
+长期自动化访问须申请「例外豁免」；robots `Crawl-delay: 30`。② 盘点站点近 3 天改动
+（近 500 条，UTC 12-18 05:04 → 12-21 05:29）：457 次编辑 + 43 个新页，命中库内歌曲
+250 次 / 209 首（12-19 单日批量小改 186 次）；库内仍有 169 首 revid 落后待下轮同步。
+
+**改动（产品默认；`probe_enabled` 保持 `False`、`probe_daily_request_budget` 保持 `600`）**：
+
+- `crawler.probe_interval_hours` 默认 **24 → 72**（3 天一轮，±40 分钟抖动；折合约 57 请求/天）。
+  5 处同步改齐：`plugin.py` 字段默认、`vcpedia_mixin` 缺配置兜底、`vcpedia_probe.ProbeScheduler`
+  构造默认、README 示例与配置表、模块注释。
+- `crawler.anubis_mode` 默认 **auto → passive**（永不解题，只报错；PoW 代码保留，需显式配置
+  `auto`/`active` 才启用）。同步改齐 `plugin.py` 字段默认与描述、`vcpedia_mixin` 兜底、
+  `vcpedia_client.VCPediaClient` 构造默认与非法值回退默认、README 与模块 docstring。
+- **顺带修复**：`vcpedia_client._ensure_auth` 此前只在 `anubis_mode == "auto"` 时提前返回，
+  `passive` 首次请求会掉进 `solve_challenge()` 抛错（无既有 cookie 时连正常 200 的站点都访问不了）。
+  现改为 `auto` / `passive` 均不预解；`passive` 仅在被显式 `force` 触发时拒绝解题并报错。
+- README「反爬与礼貌爬取」段更新为 12-05 实测结论（自报身份 200 / 浏览器 UA 418 / 裸库 567）
+  与 12-13 公告；删除 11-28 过时判断。
+- 回归：新增 `tests/test_safe_defaults.py`（6 条：配置默认值、调度器默认 72h±40min、
+  client 默认 passive 且正常请求不触碰解题、passive 遇挑战只报错不发解题请求、auto 不预解、
+  passive `_ensure_auth(force=True)` 拒绝）。
+
+**注意**：已生成的 `config.toml` 里显式写着的 `anubis_mode = "auto"` 不会被本版本自动改写，
+需要手动改成 `"passive"` 才在既有实例生效。
+
+---
+
 ## [2.24.3] - 2026-12-21
 
 ### 修复：后台自动探测入库后不重建识别词库、不自动标注

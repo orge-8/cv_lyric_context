@@ -549,20 +549,25 @@ MaiBot**，加载时会自动导入，日志里会有 `歌词文件已入库: �
 
 ### 反爬与礼貌爬取
 
-**2026-11-28 实测结论**：站点当前是「UA 黑名单式」拦截——`python-requests/*`
-这类库默认 UA 会被 403 + 挑战页挡住，而**自报身份的 bot UA 与浏览器 UA 都能
-直接访问 `api.php`**（两次请求均 200 + `batchcomplete`，未下发挑战页）。
-这与 2.22.0 时的「必须伪装浏览器 UA」判断不同，站点策略会变，别把旧结论当事实。
+**2026-12-05 实测结论**（推翻 11-28 的「UA 黑名单式」旧判断）：站点拦的是
+「伪装浏览器的自动化客户端」，不是「自报身份的爬虫」——同一时刻、同一 URL：
+自报身份的 bot UA（含仓库地址）→ **200**；伪装浏览器的 UA → **418**
+（返回标题为「正在验证…」的人机验证页）；`python-requests/*` 这类裸库 UA → **567**。
+站点策略会变，别把旧结论当事实。
 
-因此 v2.24.0 的默认行为是：
+**2026-12-13** VCPedia 修订《VCPedia:浏览前必读》，新增「数据获取声明」：
+不支持未经授权的自动化程序访问，长期自动化访问须事先联系申请「例外豁免」。
+因此 v2.24.4 起默认行为为：
 
 - `crawler.user_agent_mode = "auto"`：先用自报身份（含仓库地址），真被 403 拦下
-  才在本次进程内降级为浏览器 UA，并记一条 warning；
-- `crawler.anubis_mode = "auto"`：**不预先解题**，正常发请求，只有真收到挑战页
-  才按 Anubis 流程解一次并复用 cookie（有效期约一周）。
+  才在本次进程内降级为浏览器 UA，并记一条 warning；撞上 418/567 会自动切回自报身份；
+- `crawler.anubis_mode = "passive"`（**v2.24.4 起默认**）：**永不解题**，正常请求
+  照发；只有真收到挑战页时只报错。需要自动解题时显式改成 `auto`（收到挑战页才解一次）
+  或 `active`（每次建连先探测并预解），才会走下面的 Anubis PoW 流程。
 
-PoW 解题代码完整保留。站点重新收紧时把 `anubis_mode` 改回 `active`（每次建连
-先探测并预解），或设 `passive` 明确禁止解题、只报错。
+PoW 解题代码完整保留，但默认不启用。另注意 robots.txt 的 `Crawl-delay: 30`
+与默认 `request_interval = 0.8` 的差距：同步默认关闭、`probe_enabled` 默认 false，
+就是为了不在未授权状态下自动频繁访问站点。
 
 Anubis 流程实现参考了 [mohobot](https://github.com/CarefreeSongs712/mohobot) 的
 `music_knowledge/vcpedia.py`（MIT），并修正了它两处会失败的地方：
@@ -584,12 +589,13 @@ Anubis 流程实现参考了 [mohobot](https://github.com/CarefreeSongs712/mohob
 ```toml
 [crawler]
 probe_enabled = true          # 默认 false
-probe_interval_hours = 24     # ±40 分钟随机抖动
+probe_interval_hours = 72     # 默认 72（3 天），±40 分钟随机抖动
 probe_daily_request_budget = 600
 ```
 
-一轮约 170 个请求、3 分钟。这是本插件**唯一会在没人操作时自己联网**的功能，
-所以默认关闭；打开后不需要填 QQ 白名单（那是管「谁能在群里敲命令」的）。
+一轮约 170 个请求、3 分钟；默认 3 天一轮（折合约 57 请求/天）。这是本插件
+**唯一会在没人操作时自己联网**的功能，所以默认关闭；打开后不需要填 QQ 白名单
+（那是管「谁能在群里敲命令」的）。
 
 三条数据安全规则：
 
@@ -695,11 +701,11 @@ extra_song_dbs = "我的歌库.db"
 | `crawler.sync_batch_limit` | 0 | 单次同步最多抓取多少首，`0` 表示不限 |
 | `crawler.refill_cooldown_days` | 7 | `/歌词 补歌词` 跳过多少天内已确认无歌词的条目，`0` 表示每次都重抓 |
 | `crawler.user_agent_mode` | auto | 请求身份：`auto` 自报身份、被 403 拦下自动降级浏览器 UA；`bot` / `browser` 强制其一（v2.24.0） |
-| `crawler.anubis_mode` | auto | 挑战处理：`auto` 收到挑战才解；`active` 每次建连预解；`passive` 永不解题只报错（v2.24.0） |
+| `crawler.anubis_mode` | **passive** | 挑战处理：`passive` 永不解题只报错（v2.24.4 起默认）；`auto` 收到挑战才解；`active` 每次建连预解 |
 | `crawler.archive_raw` | true | 把词条原文压缩存档，便于日后离线重跑解析规则；关掉后仍记 revid（v2.24.0） |
 | `crawler.ca_bundle` | 空 | CA 证书文件路径（PEM），用于有 TLS 中间人的网络（证书校验恒开启，见下） |
-| `crawler.probe_enabled` | **false** | 后台自动探测：按周期批量比对 revid 并跟进上游改动，约 170 请求/天（v2.24.0） |
-| `crawler.probe_interval_hours` | 24 | 探测周期（小时），实际间隔随机浮动 ±40 分钟以错峰 |
+| `crawler.probe_enabled` | **false** | 后台自动探测：按周期批量比对 revid 并跟进上游改动，约 170 请求/轮（默认 3 天一轮）（v2.24.0） |
+| `crawler.probe_interval_hours` | 72 | 探测周期（小时），实际间隔随机浮动 ±40 分钟以错峰（v2.24.4 起默认 72，原 24） |
 | `crawler.probe_daily_request_budget` | 600 | 探测的单日请求上限，`0` 表示不限 |
 
 ### 扩展功能（`[recommend]` / `[emotion]` / `[integration]`）

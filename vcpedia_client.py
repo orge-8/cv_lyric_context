@@ -14,9 +14,10 @@ VCPedia（https://vcpedia.cn）是 MediaWiki 站点，前段挂有 Anubis 反爬
 即：**伪装浏览器最危险，自报身份反而被放行**。这与「爬虫要伪装成浏览器」
 的直觉相反，也与此前 `_downgrade_user_agent` 的设计前提相反——因此 418/567
 不再触发降级，而是切回自报身份（见 :data:`_UA_REJECT_STATUS` 与
-:meth:`VCPediaClient._revert_user_agent`）。默认 ``anubis_mode="auto"``：
-**不预先解题**，正常发请求；只有真的收到挑战页时才按下面的流程解一次，
-然后复用 cookie（有效期约一周）。
+:meth:`VCPediaClient._revert_user_agent`）。v2.24.4 起因站点 2026-12-13 公告
+（不支持未经授权的自动化访问），默认 ``anubis_mode="passive"``：**永不解题**，
+正常请求照发，收到挑战页只报错。需要自动解题时显式配置 ``auto``（收到挑战页
+才解一次）或 ``active``（建连预解），才走下面这条流程并复用 cookie（约一周）。
 
 Anubis 挑战流程（仅在被动触发时走）：
 
@@ -218,9 +219,9 @@ class VCPediaClient:
 
     ``anubis_mode``：
 
-    - ``"auto"``（默认）：不预解，直接发请求；遇挑战页才解一次。
+    - ``"passive"``（默认，v2.24.4 起）：不预解也不解题；正常请求照发，遇挑战页只报错。
+    - ``"auto"``：不预解，直接发请求；遇挑战页才解一次（2026-12-13 公告后需显式开启）。
     - ``"active"``：请求前先探测首页并预解（旧行为，站点确认收紧时可用）。
-    - ``"passive"``：永不解题，收到挑战页只报错（用于确认站点已无挑战时）。
     """
 
     def __init__(
@@ -233,7 +234,7 @@ class VCPediaClient:
         logger: Optional[logging.Logger] = None,
         ca_bundle: str = "",
         user_agent_mode: str = "auto",
-        anubis_mode: str = "auto",
+        anubis_mode: str = "passive",
     ) -> None:
         self.base_url = base_url.rstrip("/")
         self.timeout = timeout
@@ -251,7 +252,7 @@ class VCPediaClient:
             user_agent_mode, ("auto", "bot", "browser"), "auto"
         )
         self.anubis_mode = _coerce_choice(
-            anubis_mode, ("auto", "active", "passive"), "auto"
+            anubis_mode, ("auto", "active", "passive"), "passive"
         )
         self.user_agent = (
             BROWSER_USER_AGENT if self.user_agent_mode == "browser" else BOT_USER_AGENT
@@ -499,11 +500,14 @@ class VCPediaClient:
     def _ensure_auth(self, force: bool = False) -> None:
         """确保认证状态。
 
-        ``auto`` 模式**不预解**：直接发请求，真的撞上挑战页时才解一次
-        （省掉每次建连时的首页探测，也避免站点没开挑战时白算 PoW）。
+        ``auto`` / ``passive`` 模式**不预解**：直接发请求，真的撞上挑战页时
+        才走 ``_ensure_auth(force=True)`` —— ``passive`` 会在
+        :meth:`solve_challenge` 里被直接拒绝（只报错、不解题）。
         ``active`` 保留旧行为：请求前先探测首页并预解。
+        注意此处必须同时放行 passive：只放行 auto 时 passive 首请求就会掉进
+        ``solve_challenge()`` 抛错，连正常 200 的站点都访问不了。
         """
-        if self.anubis_mode == "auto" and not force:
+        if self.anubis_mode in ("auto", "passive") and not force:
             return
         if not force and self._auth_checked and self._has_auth_cookie():
             return
@@ -566,7 +570,7 @@ class VCPediaClient:
         分型规则（这是本模块的核心）：
 
         - 200 → 直接返回
-        - 403 + 挑战页 → 解 PoW 后重试；``passive`` 模式直接报错
+        - 403 + 挑战页 → 解 PoW 后重试；``passive`` 模式不解题，最终报错
         - 403 非挑战页 → auto 模式先降级 UA 再试一次，仍失败则报错
         - 418/567 → 人机验证页（伪装浏览器的自动化客户端过不去）：auto 模式下
           若已降级为浏览器 UA，切回自报身份重试一次；否则直接
