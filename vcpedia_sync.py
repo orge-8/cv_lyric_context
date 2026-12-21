@@ -88,6 +88,8 @@ class SyncStats:
     requests: int = 0
     #: 非致命告警（分类截断、枚举失败等）
     warnings: List[str] = field(default_factory=list)
+    #: v2.24.2：同步后自动标注的回执（WebUI 触发的任务没有群会话，写进摘要让页面看得到）
+    emotion_note: str = ""
 
     @property
     def elapsed(self) -> float:
@@ -125,6 +127,8 @@ class SyncStats:
             if self.requests:
                 extra.append(f"请求 {self.requests}")
             text += f"（{'，'.join(extra)}）"
+        if self.emotion_note:
+            text += self.emotion_note
         return text
 
 

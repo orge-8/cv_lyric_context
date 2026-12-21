@@ -9,6 +9,45 @@
 
 ---
 
+## [2.24.2] - 2026-12-21
+
+### 修复：WebUI 页面触发同步永远不跑自动标注
+
+**真机现象**：配置 `emotion.annotate_on_sync = true`，从 WebUI 看板点「开始增量同步」
+后 50 首更新完成，但曲库里最近 800 首新歌只有约两成有情感标签，看板「待标注」还一直
+显示 200。
+
+**根因**（两处叠加）：
+
+- `_run_sync` 里 `await self._annotate_after_sync_report(stream)` 被写在 `if stream:`
+  分支内；而 WebUI 触发同步时 `vcpedia_webui._webui_start_task` 会设
+  `self._sync_stream = ""`（页面没有群会话）→ **页面点的同步一次都不会进标注链路**，
+  只有 QQ 命令 `/歌词 同步` 才会。运行库核对：最新 40 首待标注恰为 id 8252–8291
+  连号全未标注，与「10:39 的页面同步后 0 首被标」完全吻合。
+- 即便走 QQ 命令，`annotate_on_sync_limit=30` + `annotate_budget_seconds=180`
+  也追不上大批量入库（例如 11-21 单日入库 186 首），存量越积越多。
+
+**改法**：
+
+- 把标注调用移出 `if stream:`：无群会话（`stream=""`）时同样跑标注；
+  `_annotate_after_sync_report` 改为返回 `(成功数, 尝试数)`，仅当 `stream` 非空
+  才发「（顺带完成 N/M 首情绪标注）」群回执，避免向空会话发消息。
+- WebUI 任务摘要：`SyncStats` 新增 `emotion_note`，标注结束后写入
+  「（顺带完成 N/M 首情绪标注）」，`summary()` 追加——页面轮询任务状态时能直接
+  看到标注结果（无需新增前端字段）。
+
+### 修复：看板「待标注」被硬截断在 200
+
+`lyrics.stats` 的 `emotion_pending` 原来是 `len(store.pending_emotions(limit=_ROWS_MAX))`，
+`_ROWS_MAX=200`，真实待标注（当时 572 首 = 有歌词 8244 − 已标注 7672）被静默截成 200。
+新增 `SongStore.count_pending_emotions()`（与 `pending_emotions` 同口径的
+`SELECT COUNT(*)`，不取歌词正文），`api_stats` 改用真计数。
+
+**备注**：`host_application.max_version`（1.4.99）与 `sdk.max_version`（2.23.99）
+本次未改动（官方最新 MaiBot v1.5.0 / SDK 2.24.0，待另做基线实测后放宽）。
+
+---
+
 ## [2.24.1] - 2026-12-05
 
 ### 修复：被拦到人机验证页（418/567）时不再「越降越死」

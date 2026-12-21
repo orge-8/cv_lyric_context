@@ -167,7 +167,8 @@ class VCPediaWebUIMixin:
         except Exception:
             annotated = 0
         try:
-            pending = len(store.pending_emotions(limit=_ROWS_MAX))
+            # 真计数：此前 len(pending_emotions(limit=_ROWS_MAX)) 会被截断成 200
+            pending = int(store.count_pending_emotions())
         except Exception:
             pending = 0
         last = store.meta_get("last_sync_at")

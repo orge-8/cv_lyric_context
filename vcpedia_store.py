@@ -1304,6 +1304,19 @@ class SongStore:
             ).fetchall()
         return [dict(r) for r in rows]
 
+    def count_pending_emotions(self) -> int:
+        """待标注队列的条数（与 ``pending_emotions`` 同口径，只计数不读歌词正文）。
+
+        看板统计专用：不能拿 ``len(pending_emotions(limit=200))`` 当总数——
+        队列超过上限时会被静默截断成 200，真实积压永远看不见（v2.24.2 修）。
+        """
+        with self._session() as conn:
+            row = conn.execute(
+                f"SELECT COUNT(*) FROM song s {_MAIN_LYRICS_JOIN} "
+                f"WHERE {_HAS_LYRICS} AND {_NO_EMOTION}"
+            ).fetchone()
+        return int(row[0]) if row else 0
+
     def emotion_stats(self) -> Dict[str, int]:
         """情绪标签覆盖统计：总数 / 已标注 / 各标签命中数。"""
         with self._session() as conn:

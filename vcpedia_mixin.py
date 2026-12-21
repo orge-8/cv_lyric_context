@@ -1143,9 +1143,14 @@ class VCPediaMixin:
             if note:
                 text = f"{text}\n{note}"
             await self.ctx.send.text(text, stream)
-            # 同步结果先发出去，标注再慢慢跑：就算 LLM 卡住/报错，
-            # 用户也已经拿到同步结果（抓取有 PoW 成本，结果可见性优先）
-            await self._annotate_after_sync_report(stream)
+        # 同步结果先发出去，标注再慢慢跑：就算 LLM 卡住/报错，
+        # 用户也已经拿到同步结果（抓取有 PoW 成本，结果可见性优先）。
+        # v2.24.2：标注不再关在 if stream: 里 —— WebUI 触发的同步 stream=""，
+        # 之前整个调用被跳过，页面点「开始增量同步」永远不会自动标注。
+        # 没有群会话时回执进任务摘要（stats.emotion_note），不往群里发。
+        done, tried = await self._annotate_after_sync_report(stream)
+        if tried:
+            stats.emotion_note = f"（顺带完成 {done}/{tried} 首情绪标注）"
 
     async def _vcpedia_after_sync(self, stats: SyncStats) -> str:
         """同步成功后的收尾钩子，宿主可覆盖。
@@ -1251,11 +1256,16 @@ class VCPediaMixin:
         except Exception:  # noqa: BLE001
             return "org.mai-mai.cv-lyric-context"
 
-    async def _annotate_after_sync_report(self, stream: str) -> None:
-        """同步结果发出后再补一条标注回执。异常一律吞掉。"""
+    async def _annotate_after_sync_report(self, stream: str) -> tuple[int, int]:
+        """同步结果发出后再补一条标注回执，返回 (成功数, 尝试数)。
+
+        QQ 命令触发时 stream 非空，额外发一条群回执；WebUI 触发时 stream=""，
+        不往群里发，结果由调用方写进任务摘要（stats.emotion_note）。
+        异常一律吞掉：标注失败绝不影响同步结果。
+        """
         cfg = self._annotate_config()
         if not bool(getattr(cfg, "annotate_on_sync", False)):
-            return
+            return 0, 0
         try:
             done, tried = await self._annotate_pending_emotions(
                 int(getattr(cfg, "annotate_on_sync_limit", 30))
@@ -1264,9 +1274,10 @@ class VCPediaMixin:
             self.ctx.logger.warning(
                 "同步后情绪标注异常（不影响入库）: %s", exc, exc_info=True
             )
-            return
-        if tried:
+            return 0, 0
+        if tried and stream:
             await self.ctx.send.text(f"（顺带完成 {done}/{tried} 首情绪标注）", stream)
+        return done, tried
 
     # ---------- Tool ----------
 
