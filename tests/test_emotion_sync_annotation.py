@@ -59,8 +59,8 @@ class _FakeSyncer:
     def __init__(self) -> None:
         self.calls: list = []
 
-    def run(self, categories, depth, limit, refresh):
-        self.calls.append((categories, depth, limit, refresh))
+    def run(self, categories, depth, limit, refresh, mode="sync"):
+        self.calls.append((categories, depth, limit, refresh, mode))
         return SyncStats(
             total=1, added=1, processed=1, probed=1, changed=1, finished_at=time.time()
         )
@@ -139,3 +139,39 @@ def test_stats_pending_emotions_is_real_count(tmp_path):
     first = plug._store.pending_emotions(limit=1, newest_first=True)[0]
     plug._store.mark_emotion(first["safe_name"], ["温柔"])
     assert asyncio.run(plug.api_stats())["emotion_pending"] == 204
+
+
+def test_probe_once_rebuilds_index_and_annotates(tmp_path, monkeypatch):
+    """v2.24.3：后台自动探测跑完也要重建识别词库 + 自动标注，且不发群消息。"""
+    plug = _plugin(tmp_path, [("甲", "第一首的歌词"), ("乙", "第二首的歌词")])
+    syncer = _wire_fake_sync(plug, monkeypatch)
+    rebuilt: list = []
+
+    async def _after(stats):
+        rebuilt.append(stats.added)
+        return "已重建识别词库，新增 1 首可被直接识别"
+
+    monkeypatch.setattr(plug, "_vcpedia_after_sync", _after)
+
+    async def _scenario():
+        # 生产里由 ProbeScheduler 用 asyncio.to_thread 丢进工作线程；
+        # _probe_once 依赖主循环来跑收尾协程，所以这里同样从线程里调。
+        plug._probe_loop = asyncio.get_running_loop()
+        await asyncio.to_thread(plug._probe_once)
+
+    asyncio.run(_scenario())
+
+    assert len(syncer.calls) == 1 and syncer.calls[0][4] == "probe"
+    assert rebuilt == [1], "探测入库后必须重建识别词库"
+    assert plug._ctx.llm.calls == 2, "探测入库后必须自动标注"
+    assert plug._store.emotion_stats()["annotated"] == 2
+    assert plug._ctx.sent == [], "自动探测没有群会话，不能发任何消息"
+    assert "顺带完成 2/2 首情绪标注" in plug._sync_stats.summary()
+
+
+def test_probe_after_sync_skips_without_loop(tmp_path, monkeypatch):
+    """没有事件循环时收尾只记日志跳过，不抛异常拖垮探测结果。"""
+    plug = _plugin(tmp_path, [("甲", "一句歌词")])
+    plug._probe_loop = None
+    plug._probe_after_sync(SyncStats(added=1, finished_at=time.time()))
+    assert plug._ctx.llm.calls == 0

@@ -134,6 +134,7 @@ class VCPediaMixin:
             )
         self._refetch_stop = False
         self._probe = None
+        self._probe_loop = None
         self._probe_restart = False
         if not getattr(self, "_fetch_lock", None):
             self._fetch_lock = threading.Lock()
@@ -166,8 +167,12 @@ class VCPediaMixin:
         )
         # start 是协程；在同步的 _vcpedia_init 里没法 await。任务必须留住引用，
         # 否则可能在使用前被 GC 回收（CPython 只对持有引用的任务保证存活）。
+        # 同时记下主事件循环：_probe_once 在调度器线程里跑完抓取后，
+        # 靠它把「重建索引 + 自动标注」的协程投回主循环执行（v2.24.3）。
         try:
-            self._probe_start_task = asyncio.get_running_loop().create_task(self._probe.start())
+            loop = asyncio.get_running_loop()
+            self._probe_loop = loop
+            self._probe_start_task = loop.create_task(self._probe.start())
         except RuntimeError:
             self.ctx.logger.debug("VCPedia: 无事件循环，自动探测未启动")
 
@@ -186,6 +191,7 @@ class VCPediaMixin:
         if not lock.acquire(blocking=False):
             self.ctx.logger.info("VCPedia: 自动探测跳过本轮——有其他同步在跑")
             return
+        stats = None
         try:
             budget = int(getattr(self.config.crawler, "probe_daily_request_budget", 600) or 0)
             used = self._probe_budget_used()
@@ -205,13 +211,46 @@ class VCPediaMixin:
             )
             self._sync_stats = stats
             self._probe_budget_add(int(getattr(stats, "requests", 0) or 0))
-            self.ctx.logger.info("VCPedia: 自动探测结束——%s", stats.summary())
-            for line in stats.warnings:
-                self.ctx.logger.warning("VCPedia: %s", line)
         except Exception as exc:  # noqa: BLE001 - 由调度器退避重试
             self.ctx.logger.warning("VCPedia: 自动探测失败: %s", exc)
+            return
         finally:
             lock.release()
+        # v2.24.3：探测入库后补齐与手动同步一致的异步收尾（重建识别词库 + 自动标注）。
+        # 抓取锁已在 finally 释放——收尾是线程池/LLM 工作，不占用抓取互斥锁。
+        try:
+            self._probe_after_sync(stats)
+        except Exception as exc:  # noqa: BLE001 - 收尾异常不影响已入库结果
+            self.ctx.logger.warning("VCPedia: 自动探测收尾异常（不影响入库）: %s", exc)
+        self.ctx.logger.info("VCPedia: 自动探测结束——%s", stats.summary())
+        for line in stats.warnings:
+            self.ctx.logger.warning("VCPedia: %s", line)
+
+    def _probe_after_sync(self, stats: Any) -> None:
+        """自动探测入库后的异步收尾：重建识别词库 → 自动标注情绪标签。
+
+        ``_probe_once`` 跑在调度器的工作线程里、没有事件循环，这里把协程投回
+        主事件循环并等它跑完（主循环此时在 ``to_thread`` 外继续运行，不会死锁）。
+        收尾异常只记日志，绝不影响已经入库的探测结果。
+        """
+        loop = getattr(self, "_probe_loop", None)
+        if loop is None or loop.is_closed():
+            self.ctx.logger.warning("VCPedia: 自动探测收尾跳过——无可用事件循环")
+            return
+        future = asyncio.run_coroutine_threadsafe(self._probe_after_sync_async(stats), loop)
+        future.result()
+
+    async def _probe_after_sync_async(self, stats: Any) -> None:
+        """重建识别词库 + 自动标注；探测没有群会话，stream 传空不发群回执。"""
+        try:
+            note = await self._vcpedia_after_sync(stats)
+            if note:
+                self.ctx.logger.info("VCPedia: 自动探测收尾——%s", note)
+        except Exception as exc:  # noqa: BLE001 - 重建失败不影响已入库的数据
+            self.ctx.logger.warning("VCPedia: 自动探测后重建索引失败: %s", exc, exc_info=True)
+        done, tried = await self._annotate_after_sync_report("")
+        if tried:
+            stats.emotion_note = f"（顺带完成 {done}/{tried} 首情绪标注）"
 
     def _probe_budget_used(self) -> int:
         """今日已用请求数（按本地日期做键，跨天自动复位）。"""

@@ -9,6 +9,35 @@
 
 ---
 
+## [2.24.3] - 2026-12-21
+
+### 修复：后台自动探测入库后不重建识别词库、不自动标注
+
+**现象**：`crawler.probe_enabled = true` 时，自动探测抓到的新歌/更新直接入库，
+但既不会进内存歌词索引（要等下一次有 added/updated 的手动同步、某首重抓补词或重启 MaiBot
+才生效），也不会进自动标注链路——探测写入的新歌带着空标签躺在待标注队列里。
+运行库核对：12-12 / 12-13 入库的 id 8284–8291 正是探测写入（`last_probe_summary` 记 12-13
+「新增 2，更新 3」），至今全部未标注，是 572 存量的组成部分。
+
+**根因**：收尾两件事（`_vcpedia_after_sync` 重建索引、`_annotate_after_sync_report` 自动标注）
+只挂在手动同步 `_run_sync` 上；`_probe_once` 由 `ProbeScheduler` 丢进工作线程执行，
+只做了 `syncer.run(mode="probe")` + 日志，没有事件循环也调不了这两个 async 方法。
+
+**改法**：
+
+- `_start_probe` 记下主事件循环 `_probe_loop`（`_vcpedia_init` 里初始化为 `None`）。
+- `_probe_once` 在释放 `_fetch_lock` 后调用 `_probe_after_sync(stats)`：用
+  `asyncio.run_coroutine_threadsafe` 把协程投回主循环并等待完成，依次执行
+  `await _vcpedia_after_sync(stats)`（重建识别词库，结果写 info 日志）和
+  `_annotate_after_sync_report("")`（自动标注；探测没有群会话，不发群消息，回执写
+  `stats.emotion_note`，随后的「自动探测结束——…」日志摘要可见）。
+- 收尾异常一律只记 warning，不影响已入库的探测结果；取不到事件循环（脚本/单测直调）时
+  跳过收尾并告警。抓取锁不覆盖收尾阶段（与手动同步一致，收尾是线程池/LLM 工作）。
+- 回归：`tests/test_emotion_sync_annotation.py` 增 2 条（探测后重建索引 + 标注 + 不发消息；
+  无循环时安全跳过）。
+
+---
+
 ## [2.24.2] - 2026-12-21
 
 ### 修复：WebUI 页面触发同步永远不跑自动标注
