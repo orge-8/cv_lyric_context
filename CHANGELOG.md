@@ -9,6 +9,31 @@
 
 ---
 
+## [2.24.5] - 2026-12-21
+
+### 默认值收紧：`probe_interval_hours` 默认 72h → 168h（7 天，仍为字段上限）
+
+**依据**（2026-12-21 分页抓取 VCPedia recentchanges 4000 条，UTC 11-26 14:04 → 12-21 12:17，
+约 25 天）：库内歌曲 26/26 天每天都有改动（日均独立 57.7 首、中位 34、单日最高 235；
+≥50 首/天的有 10 天），新歌曲页粗筛 75 个（2.9/天）——没有"安静日"可省，间隔调大只改变
+攒批长度。按累计改动估算请求量（固定 ~203/轮 + 正文 ~改动/20 批）：3 天 ≈ 71 请求/天，
+4 天 ≈ 54，5 天 ≈ 44，**7 天 ≈ 32 请求/天**（固定探测成本约减半）。
+
+**改动**：
+
+- `crawler.probe_interval_hours` 默认 **72 → 168**（7 天 ±40 分钟抖动）；字段范围仍为
+  `ge=1.0, le=168.0`（上限未动，用户明确保留）。5 处同步改齐：`plugin.py` 字段默认与描述、
+  `vcpedia_mixin` 缺配置兜底、`vcpedia_probe.ProbeScheduler` 默认、README 示例与配置表、
+  模块注释。
+- `tests/test_safe_defaults.py` 断言同步改为 168 / 168h ±40min。
+- `probe_enabled` 仍默认 `False`；`anubis_mode` 仍默认 `passive`；`probe_daily_request_budget`
+  仍默认 `600`。
+
+**注意**：已生成 `config.toml` 里显式写着的 `probe_interval_hours = 72.0` 不会被自动改写，
+老实例需手动改成 `168`（或删键取默认）。
+
+---
+
 ## [2.24.4] - 2026-12-21
 
 ### 默认值收紧：自动探测周期 24h → 72h、`anubis_mode` 默认 auto → passive

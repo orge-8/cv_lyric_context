@@ -4,8 +4,8 @@
 
 1. **不阻塞事件循环**：抓取逻辑是同步阻塞的，全部丢进 ``asyncio.to_thread``；
 2. **首跑延迟 10~70 分钟**：避开宿主启动高峰（那时各插件都在建索引）；
-3. **周期带抖动**：默认 72h ± 40min（v2.24.4 起，此前为 24h；可由
-   ``probe_interval_hours`` 配置覆盖），抖动是随机的，避免多实例在整点形成尖峰；
+3. **周期带抖动**：默认 168h ± 40min（v2.24.5 起；v2.24.4 曾为 72h，更早为 24h；
+   可由 ``probe_interval_hours`` 配置覆盖），抖动是随机的，避免多实例在整点形成尖峰；
    同一台机器上还有别的插件在打同一个站点，抖动是唯一可行的错峰手段；
 4. **失败只警告不退出**：一次失败按 15min 起、翻倍、封顶 6h 重试，循环永不终止；
 5. **停止要快**：``stop()`` 最多等 2 秒——线程里的在途请求无法被 cancel 打断，
@@ -42,7 +42,7 @@ class ProbeScheduler:
         logger: logging.Logger,
         *,
         enabled: bool = False,
-        interval_hours: float = 72.0,
+        interval_hours: float = 168.0,
         jitter_minutes: float = DEFAULT_JITTER_MINUTES,
         first_delay: Tuple[float, float] = DEFAULT_FIRST_DELAY,
         on_next: Optional[Callable[[float], None]] = None,

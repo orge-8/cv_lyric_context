@@ -2,7 +2,7 @@
 """v2.24.4 安全默认值回归：自动探测更保守 + 默认不再自动解 Anubis 挑战。
 
 - `crawler.probe_enabled` 默认保持 False（唯一会在无人操作时自动联网的功能）
-- `crawler.probe_interval_hours` 默认 24 → 72（3 天一轮 ±40 分钟抖动）
+- `crawler.probe_interval_hours` 默认 24 → 72（v2.24.4）→ 168（v2.24.5，7 天一轮 ±40 分钟抖动；上限 168 不变）
 - `crawler.anubis_mode` 默认 auto → passive（2026-12-13 站点公告后默认不解题）
 - 顺带修：`_ensure_auth` 以前只在 auto 下提前返回，passive 首请求就会掉进
   `solve_challenge()` 抛错，正常 200 的站点都访问不了
@@ -43,16 +43,16 @@ def test_plugin_crawler_defaults_are_conservative():
     plug.set_plugin_config({})
     crawler = plug.config.crawler
     assert crawler.probe_enabled is False, "自动联网功能不能默认开启"
-    assert crawler.probe_interval_hours == 72.0
+    assert crawler.probe_interval_hours == 168.0
     assert crawler.probe_daily_request_budget == 600
     assert crawler.anubis_mode == "passive", "公告后默认不再自动解题"
 
 
-def test_probe_scheduler_default_interval_is_72h():
+def test_probe_scheduler_default_interval_is_168h():
     sched = ProbeScheduler(lambda: None, logging.getLogger("test-safe-defaults"))
-    assert sched.interval_hours == 72.0
+    assert sched.interval_hours == 168.0
     delay = sched._next_delay(0.0)
-    assert 72 * 3600 - 40 * 60 <= delay <= 72 * 3600 + 40 * 60
+    assert 168 * 3600 - 40 * 60 <= delay <= 168 * 3600 + 40 * 60
 
 
 def test_client_default_is_passive_and_normal_request_does_not_solve(monkeypatch):

@@ -163,7 +163,7 @@ class VCPediaMixin:
             self.ctx.logger,
             enabled=True,
             interval_hours=float(
-                getattr(self.config.crawler, "probe_interval_hours", 72.0) or 72.0
+                getattr(self.config.crawler, "probe_interval_hours", 168.0) or 168.0
             ),
             on_next=self._record_next_probe,
         )

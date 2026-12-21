@@ -589,13 +589,13 @@ Anubis 流程实现参考了 [mohobot](https://github.com/CarefreeSongs712/mohob
 ```toml
 [crawler]
 probe_enabled = true          # 默认 false
-probe_interval_hours = 72     # 默认 72（3 天），±40 分钟随机抖动
+probe_interval_hours = 168    # 默认 168（7 天），±40 分钟随机抖动
 probe_daily_request_budget = 600
 ```
 
-一轮约 170 个请求、3 分钟；默认 3 天一轮（折合约 57 请求/天）。这是本插件
-**唯一会在没人操作时自己联网**的功能，所以默认关闭；打开后不需要填 QQ 白名单
-（那是管「谁能在群里敲命令」的）。
+一轮约 170 个请求、3 分钟（另加正文批：本轮攒下的改动约每 20 首 1 个请求）；
+默认 7 天一轮（折合约 32 请求/天）。这是本插件**唯一会在没人操作时自己联网**的功能，
+所以默认关闭；打开后不需要填 QQ 白名单（那是管「谁能在群里敲命令」的）。
 
 三条数据安全规则：
 
@@ -704,8 +704,8 @@ extra_song_dbs = "我的歌库.db"
 | `crawler.anubis_mode` | **passive** | 挑战处理：`passive` 永不解题只报错（v2.24.4 起默认）；`auto` 收到挑战才解；`active` 每次建连预解 |
 | `crawler.archive_raw` | true | 把词条原文压缩存档，便于日后离线重跑解析规则；关掉后仍记 revid（v2.24.0） |
 | `crawler.ca_bundle` | 空 | CA 证书文件路径（PEM），用于有 TLS 中间人的网络（证书校验恒开启，见下） |
-| `crawler.probe_enabled` | **false** | 后台自动探测：按周期批量比对 revid 并跟进上游改动，约 170 请求/轮（默认 3 天一轮）（v2.24.0） |
-| `crawler.probe_interval_hours` | 72 | 探测周期（小时），实际间隔随机浮动 ±40 分钟以错峰（v2.24.4 起默认 72，原 24） |
+| `crawler.probe_enabled` | **false** | 后台自动探测：按周期批量比对 revid 并跟进上游改动，约 170 请求/轮（默认 7 天一轮）（v2.24.0） |
+| `crawler.probe_interval_hours` | 168 | 探测周期（小时，上限 168），实际间隔随机浮动 ±40 分钟以错峰（v2.24.5 起默认 168，v2.24.4 曾为 72，原 24） |
 | `crawler.probe_daily_request_budget` | 600 | 探测的单日请求上限，`0` 表示不限 |
 
 ### 扩展功能（`[recommend]` / `[emotion]` / `[integration]`）

@@ -1388,8 +1388,8 @@ class CrawlerSection(PluginConfigBase):
         ),
     )
     probe_interval_hours: float = Field(
-        default=72.0, ge=1.0, le=168.0,
-        description="自动探测周期（小时），实际间隔会随机浮动 ±40 分钟以错峰（默认 72 = 3 天）",
+        default=168.0, ge=1.0, le=168.0,
+        description="自动探测周期（小时），实际间隔会随机浮动 ±40 分钟以错峰（默认 168 = 7 天）",
     )
     probe_daily_request_budget: int = Field(
         default=600, ge=0, le=100000,
