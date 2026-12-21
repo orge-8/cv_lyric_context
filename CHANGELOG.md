@@ -28,6 +28,8 @@
 - `tests/test_safe_defaults.py` 断言同步改为 168 / 168h ±40min。
 - `probe_enabled` 仍默认 `False`；`anubis_mode` 仍默认 `passive`；`probe_daily_request_budget`
   仍默认 `600`。
+- 兼容声明：`_manifest.json` 的 `host_application.max_version` 由 `1.4.99` 放宽到
+  `1.5.99`（覆盖 MaiBot 1.5.x；`sdk` 区间 `2.1.0~2.23.99` 未变）。
 
 **注意**：已生成 `config.toml` 里显式写着的 `probe_interval_hours = 72.0` 不会被自动改写，
 老实例需手动改成 `168`（或删键取默认）。
